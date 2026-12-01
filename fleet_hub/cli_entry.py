@@ -225,23 +225,65 @@ def cmd_check_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_darwin_ifconfig_routable_ipv4(output: str) -> list[str]:
+    """Return active, non-/32 IPv4 addresses from macOS ifconfig output."""
+    routable: list[str] = []
+    cur_active = False
+    cur_ips: list[str] = []
+
+    def _flush() -> None:
+        if cur_active:
+            for ip in cur_ips:
+                if not ip.startswith(("127.", "169.254.", "0.")) and ip not in routable:
+                    routable.append(ip)
+
+    for raw_line in (output or "").splitlines():
+        if raw_line and not raw_line[0].isspace() and ":" in raw_line:
+            _flush()
+            cur_active = False
+            cur_ips = []
+            continue
+        stripped = raw_line.strip()
+        if stripped == "status: active":
+            cur_active = True
+            continue
+        m = re.match(r"^inet\s+(\d+\.\d+\.\d+\.\d+)\s+netmask\s+(\S+)", stripped)
+        if m:
+            ip, mask = m.group(1), m.group(2).lower()
+            if mask not in ("0xffffffff", "255.255.255.255"):
+                cur_ips.append(ip)
+    _flush()
+    return routable
+
+
 def _detect_lan_hosts() -> list[str]:
-    """Discover non-loopback local IPv4 addresses and mDNS/hostname for remote access allowlist."""
+    """Discover non-loopback routable local IPv4 addresses and mDNS/hostname for remote allowlist."""
     hosts: list[str] = []
 
     def _add(val: str) -> None:
         item = val.strip().lower()
-        if not item or item.startswith(("127.", "169.254.", "0.")):
+        if not item or item.startswith(("127.", "169.254.", "0.", "198.18.", "198.19.")):
             return
         if item not in hosts:
             hosts.append(item)
+
+    # Probe default-route interface first so the primary active LAN IP comes #1.
+    for probe_target in (("1.1.1.1", 80), ("10.255.255.255", 1)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(probe_target)
+            _add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            sock.close()
 
     sys_name = platform.system()
     if sys_name == "Darwin":
         try:
             proc = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3)
             if proc.returncode == 0:
-                for ip in re.findall(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", proc.stdout):
+                for ip in _parse_darwin_ifconfig_routable_ipv4(proc.stdout):
                     _add(ip)
         except (subprocess.SubprocessError, OSError):
             pass
@@ -254,16 +296,6 @@ def _detect_lan_hosts() -> list[str]:
                         _add(tok)
         except (subprocess.SubprocessError, OSError):
             pass
-
-    for probe_target in (("10.255.255.255", 1), ("1.1.1.1", 80)):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.connect(probe_target)
-            _add(sock.getsockname()[0])
-        except OSError:
-            pass
-        finally:
-            sock.close()
 
     if sys_name == "Darwin":
         try:
@@ -337,7 +369,8 @@ def cmd_remote(args: argparse.Namespace) -> int:
             print("Invalid bind host", file=sys.stderr)
             return 1
         merged_hosts: list[str] = []
-        for h in [*_detect_lan_hosts(), *secrets.allowed_hosts_list(), *_clean_allow_host_entries(args.allow_host or [])]:
+        base_hosts = [] if getattr(args, "replace_hosts", False) else secrets.allowed_hosts_list()
+        for h in [*_detect_lan_hosts(), *base_hosts, *_clean_allow_host_entries(args.allow_host or [])]:
             if h not in merged_hosts:
                 merged_hosts.append(h)
 
@@ -388,11 +421,17 @@ def cmd_remote(args: argparse.Namespace) -> int:
             "FLEET_TRUST_PROXY": "0",
         }
     )
-    if not getattr(args, "no_restart", False) and manage_service("status")[0]:
-        ok, msg = manage_service("install")
-        print(msg)
-        if not ok:
-            return 1
+    if not getattr(args, "no_restart", False):
+        if manage_service("status")[0]:
+            ok, msg = manage_service("install")
+            print(msg)
+            if not ok:
+                return 1
+        else:
+            print(
+                "Note: no managed background service is active; if you started a foreground `ultra daemon`, stop and restart it to unbind 0.0.0.0.",
+                file=sys.stderr,
+            )
     print("Remote access disabled; cockpit reverted to loopback 127.0.0.1 only.")
     return 0
 
@@ -496,6 +535,7 @@ def main() -> int:
     p_rem_en = rem_sub.add_parser("enable", help="Bind non-loopback interface with token auth & Host allowlist")
     p_rem_en.add_argument("--bind-host", default="0.0.0.0", help="Listen IP (default: 0.0.0.0)")
     p_rem_en.add_argument("--allow-host", action="append", default=[], help="Extra allowed Host/domain (repeatable or comma-separated)")
+    p_rem_en.add_argument("--replace-hosts", action="store_true", help="Replace previously stored allowlist hosts instead of merging")
     p_rem_en.add_argument("--trust-proxy", action="store_true", help="Trust X-Forwarded-Proto/For from loopback reverse proxy")
     p_rem_en.add_argument("--no-restart", action="store_true", help="Update config without installing/restarting service")
     p_rem_en.set_defaults(func=cmd_remote)

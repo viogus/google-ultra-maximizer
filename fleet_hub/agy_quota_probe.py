@@ -53,9 +53,13 @@ def discover_daemon_endpoints() -> list[tuple[str, str, str]]:
         Path.home() / ".gemini" / "antigravity-cli" / "daemon",
     ]
     for ddir in daemon_dirs:
-        if not ddir.is_dir():
+        try:
+            if not ddir.is_dir():
+                continue
+            files = sorted(ddir.glob("hub_*.json"), key=_safe_mtime, reverse=True)
+        except OSError:
             continue
-        for fp in sorted(ddir.glob("hub_*.json"), key=_safe_mtime, reverse=True):
+        for fp in files:
             try:
                 meta = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
             except (OSError, json.JSONDecodeError):

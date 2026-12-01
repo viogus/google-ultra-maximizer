@@ -23,6 +23,9 @@ HUB_ROOT = Path(__file__).resolve().parent.parent
 if str(HUB_ROOT) not in sys.path:
     sys.path.insert(0, str(HUB_ROOT))
 
+# Isolate unit tests from the developer's live ~/.config/ultra-maximizer/secrets.env
+os.environ["FLEET_SECRETS_PATH"] = str(Path(tempfile.gettempdir()) / f"fleet-test-nonexistent-{os.getpid()}.env")
+
 from fleet_hub import gflow_wire_probe
 from fleet_hub.agy_quota_probe import (
     parse_quota_summary_payload,
@@ -1622,7 +1625,9 @@ class TestFleetHub(unittest.TestCase):
             # macOS plist generation escapes XML metacharacters cleanly via plistlib
             plist_out = root / "test.plist"
             sec_xml = RuntimeSecrets(fleet_proxy="http://127.0.0.1:1082/?a=1&b=<evil>")
-            with mock.patch("fleet_hub.service_manager._detect_macos_plist", return_value=("io.test", plist_out)), mock.patch(
+            with mock.patch("fleet_hub.service_manager.Path.home", return_value=root), mock.patch(
+                "fleet_hub.service_manager._detect_macos_plist", return_value=("io.test", plist_out)
+            ), mock.patch(
                 "fleet_hub.service_manager.load_secrets", return_value=sec_xml
             ), mock.patch(
                 "fleet_hub.service_manager.subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
@@ -1914,11 +1919,76 @@ class TestFleetHub(unittest.TestCase):
                     self.assertEqual(health_data, {"ok": True, "auth_required": True})
                     self.assertNotIn("paid_api_enabled", health_data)
 
+                    # Unauthenticated GET /login has Referrer-Policy: same-origin; /favicon.ico returns 204 without auth
+                    conn.request("GET", "/login", headers={"Host": "cockpit.example.test"})
+                    r_login = conn.getresponse()
+                    r_login.read()
+                    self.assertEqual(r_login.status, 200)
+                    self.assertEqual(r_login.getheader("Referrer-Policy"), "same-origin")
+
+                    conn.request("GET", "/favicon.ico", headers={"Host": "cockpit.example.test"})
+                    r_fav = conn.getresponse()
+                    r_fav.read()
+                    self.assertEqual(r_fav.status, 204)
+
                     # Disallowed Host -> 403
                     conn.request("GET", "/api/health", headers={"Host": "evil.example:7788"})
                     r_evil = conn.getresponse()
                     r_evil.read()
                     self.assertEqual(r_evil.status, 403)
+
+                    # Safari-style POST /login with Origin: null + Sec-Fetch-Site: same-origin succeeds
+                    conn.request(
+                        "POST",
+                        "/login",
+                        body=urllib.parse.urlencode({"token": f"  {token}  "}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "null",
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-Forwarded-For": "10.0.0.55",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_saf = conn.getresponse()
+                    r_saf.read()
+                    self.assertEqual(r_saf.status, 303)
+                    self.assertEqual(r_saf.getheader("Location"), "/")
+                    self.assertIn("fleet_session=", r_saf.getheader("Set-Cookie") or "")
+
+                    # Adversarial POST /login with Origin: null WITHOUT Sec-Fetch-Site: same-origin -> 403 HTML error (no redirect loop)
+                    for bad_sfs in (None, "cross-site"):
+                        hdrs = {
+                            "Host": "cockpit.example.test",
+                            "Origin": "null",
+                            "X-Forwarded-For": "10.0.0.56",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        }
+                        if bad_sfs:
+                            hdrs["Sec-Fetch-Site"] = bad_sfs
+                        conn.request("POST", "/login", body=urllib.parse.urlencode({"token": token}), headers=hdrs)
+                        r_null_bad = conn.getresponse()
+                        body_null_bad = r_null_bad.read().decode("utf-8")
+                        self.assertEqual(r_null_bad.status, 403)
+                        self.assertIn("action=\"/login\"", body_null_bad)
+
+                    # Reverse-proxy default port normalization: Host: cockpit.example.test:443 + Origin: https://cockpit.example.test
+                    conn.request(
+                        "POST",
+                        "/login",
+                        body=urllib.parse.urlencode({"token": token}),
+                        headers={
+                            "Host": "cockpit.example.test:443",
+                            "Origin": "https://cockpit.example.test",
+                            "X-Forwarded-For": "10.0.0.57",
+                            "X-Forwarded-Proto": "https",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_port_norm = conn.getresponse()
+                    r_port_norm.read()
+                    self.assertEqual(r_port_norm.status, 303)
+                    self.assertIn("Secure", r_port_norm.getheader("Set-Cookie") or "")
 
                     # Bearer auth works with allowed Host
                     conn.request(
@@ -1984,17 +2054,121 @@ class TestFleetHub(unittest.TestCase):
                     self.assertIn("Secure", set_cookie)
                     cookie_pair = set_cookie.split(";", 1)[0]
 
-                    # Cookie unlocks GET / (with /logout button) and GET /api/state
+                    # Cookie unlocks GET / (with /logout button, Referrer-Policy: same-origin) and GET /api/state
                     conn.request("GET", "/", headers={"Host": "cockpit.example.test", "Cookie": cookie_pair})
                     r_page = conn.getresponse()
                     page_html = r_page.read().decode("utf-8")
                     self.assertEqual(r_page.status, 200)
+                    self.assertEqual(r_page.getheader("Referrer-Policy"), "same-origin")
                     self.assertIn("/logout", page_html)
 
                     conn.request("GET", "/api/state", headers={"Host": "10.0.0.5", "Cookie": cookie_pair})
                     r_api = conn.getresponse()
                     r_api.read()
                     self.assertEqual(r_api.status, 200)
+
+                    # Sibling bracketed cookie on localhost must not break SimpleCookie parsing
+                    conn.request("GET", "/api/state", headers={"Host": "10.0.0.5", "Cookie": f"bad[name]=1; {cookie_pair}"})
+                    r_sib = conn.getresponse()
+                    r_sib.read()
+                    self.assertEqual(r_sib.status, 200)
+
+                    # Non-ASCII Bearer, non-ASCII /login token, Unicode superscript cookie expiry, and non-ASCII CSRF return clean 401/403 (never crash)
+                    conn.request(
+                        "GET",
+                        "/api/state",
+                        headers={"Host": "cockpit.example.test", "Authorization": "Bearer 令牌测试".encode("utf-8").decode("latin-1")},
+                    )
+                    r_nonascii_b = conn.getresponse()
+                    r_nonascii_b.read()
+                    self.assertEqual(r_nonascii_b.status, 401)
+
+                    conn.request(
+                        "GET",
+                        "/api/state",
+                        headers={"Host": "cockpit.example.test", "Cookie": "fleet_session=².deadbeef"},
+                    )
+                    r_sup = conn.getresponse()
+                    r_sup.read()
+                    self.assertEqual(r_sup.status, 401)
+
+                    conn.request(
+                        "POST",
+                        "/login",
+                        body=urllib.parse.urlencode({"token": "令牌测试"}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "http://cockpit.example.test",
+                            "X-Forwarded-For": "10.0.0.61",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_na_tok = conn.getresponse()
+                    r_na_tok.read()
+                    self.assertEqual(r_na_tok.status, 401)
+
+                    conn.request(
+                        "POST",
+                        "/api/refresh-telemetry",
+                        body=json.dumps({"csrf": "跨站令牌"}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "http://cockpit.example.test",
+                            "Cookie": cookie_pair,
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    r_na_csrf = conn.getresponse()
+                    r_na_csrf.read()
+                    self.assertEqual(r_na_csrf.status, 403)
+
+                    # Spoofed leftmost X-Forwarded-For cannot bypass rate limit keyed on rightmost non-loopback proxy hop
+                    for i in range(10):
+                        conn.request(
+                            "POST",
+                            "/login",
+                            body=urllib.parse.urlencode({"token": "wrong-token"}),
+                            headers={
+                                "Host": "cockpit.example.test",
+                                "Origin": "http://cockpit.example.test",
+                                "X-Forwarded-For": f"10.0.1.{i + 1}, 10.0.0.88",
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                        )
+                        r_xff = conn.getresponse()
+                        r_xff.read()
+                        self.assertEqual(r_xff.status, 401)
+
+                    conn.request(
+                        "POST",
+                        "/login",
+                        body=urllib.parse.urlencode({"token": "wrong-token"}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "http://cockpit.example.test",
+                            "X-Forwarded-For": "10.0.1.250, 10.0.0.88",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_xff_429 = conn.getresponse()
+                    r_xff_429.read()
+                    self.assertEqual(r_xff_429.status, 429)
+
+                    # Non-JSON POST without session redirects 303 /login instead of showing raw 401 JSON
+                    conn.request(
+                        "POST",
+                        "/api/settings",
+                        body=urllib.parse.urlencode({"PAID_API_MONTHLY_USD": "50"}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "http://cockpit.example.test",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_form_unauth = conn.getresponse()
+                    r_form_unauth.read()
+                    self.assertEqual(r_form_unauth.status, 303)
+                    self.assertEqual(r_form_unauth.getheader("Location"), "/login")
 
                     # POST /logout clears session cookie
                     conn.request(
@@ -2036,10 +2210,49 @@ class TestFleetHub(unittest.TestCase):
                     self.assertNotIn("FLEET_ACCESS_TOKEN", saved_txt)
                     self.assertNotIn("FLEET_ALLOWED_HOSTS", saved_txt)
                     self.assertNotIn("FLEET_TRUST_PROXY", saved_txt)
+
+                    # Reject nan/inf floats in settings calibration
+                    ok_nan, _ = c.apply_settings_form({"PAID_API_MONTHLY_USD": "nan"})
+                    self.assertFalse(ok_nan)
+                    ok_inf, _ = c.apply_settings_form({"PAID_API_MONTHLY_USD": "inf"})
+                    self.assertFalse(ok_inf)
                     conn.close()
                 finally:
                     c.shutdown()
                     t.join(timeout=2)
+
+            # 2b. Fail-closed on non-loopback bound server even if token is cleared on disk while running
+            with mock.patch("fleet_hub.cockpit.load_secrets", return_value=remote_sec):
+                c_nl = CockpitServer(db, ai_hub, port=0, bind_host="0.0.0.0")
+            nl_port = c_nl.server.server_address[1]
+            t_nl = threading.Thread(target=c_nl.serve_forever, daemon=True)
+            t_nl.start()
+            try:
+                with mock.patch("fleet_hub.cockpit.load_secrets", return_value=RuntimeSecrets(fleet_access_token="")):
+                    conn_nl = http.client.HTTPConnection("127.0.0.1", nl_port, timeout=5)
+                    conn_nl.request("GET", "/api/state", headers={"Host": f"127.0.0.1:{nl_port}"})
+                    r_nl_auth = conn_nl.getresponse()
+                    r_nl_auth.read()
+                    self.assertIn(r_nl_auth.status, (401, 403))
+
+                    conn_nl.request("GET", "/api/health", headers={"Host": f"127.0.0.1:{nl_port}"})
+                    r_nl_h = conn_nl.getresponse()
+                    r_nl_h.read()
+                    self.assertEqual(r_nl_h.status, 403)
+
+                    # Raw socket without Host header must return 403 on non-loopback server
+                    import socket as _sock
+                    raw_s = _sock.create_connection(("127.0.0.1", nl_port), timeout=5)
+                    try:
+                        raw_s.sendall(b"GET /api/state HTTP/1.1\r\nConnection: close\r\n\r\n")
+                        raw_resp = raw_s.recv(4096)
+                        self.assertIn(b"403 Forbidden", raw_resp)
+                    finally:
+                        raw_s.close()
+                    conn_nl.close()
+            finally:
+                c_nl.shutdown()
+                t_nl.join(timeout=2)
 
             # 3. LaunchAgent install waits for bootout teardown and retries bootstrap once
             plist_out = root / "io.retry.plist"
@@ -2064,6 +2277,44 @@ class TestFleetHub(unittest.TestCase):
                 ok_retry, msg_retry = _macos_service_action("install")
                 self.assertTrue(ok_retry, msg_retry)
                 self.assertEqual(m_sub.call_count, 5)
+
+            # 4. _parse_darwin_ifconfig_routable_ipv4 skips /32 stubs and inactive interfaces
+            from fleet_hub.cli_entry import _parse_darwin_ifconfig_routable_ipv4
+
+            sample_ifconfig = (
+                "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+                "\tinet 10.0.0.8 netmask 0xffffffff broadcast 10.0.0.8\n"
+                "\tstatus: active\n"
+                "en5: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+                "\tinet 10.0.0.9 netmask 0xffffff00 broadcast 10.0.0.255\n"
+                "\tstatus: inactive\n"
+                "en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+                "\tinet 10.0.0.5 netmask 0xffffff00 broadcast 10.0.0.255\n"
+                "\tstatus: active\n"
+            )
+            self.assertEqual(_parse_darwin_ifconfig_routable_ipv4(sample_ifconfig), ["10.0.0.5"])
+
+            # 5. _probe_flow_genie masks email in BOTH detail and meta when privacy=True
+            fake_gflow_py = root / "gflow_py_priv"
+            fake_gflow_py.write_text("", encoding="utf-8")
+            with mock.patch("fleet_hub.telemetry.load_secrets", return_value=RuntimeSecrets(flow_monthly_credits=25000.0)), mock.patch(
+                "fleet_hub.telemetry.resolve_tool_bin", return_value=Path("/usr/local/bin/gflow")
+            ), mock.patch("fleet_hub.telemetry.GFLOW_PYTHON_CANDIDATE", fake_gflow_py), mock.patch(
+                "fleet_hub.telemetry.subprocess.run",
+                return_value=mock.Mock(returncode=0, stdout='{"status":"ok","authenticated":true,"credits":1200,"email":"alice@example.com"}\n', stderr=""),
+            ):
+                card_priv = _probe_flow_genie(db, privacy=True)
+            self.assertNotIn("alice@example.com", card_priv["detail"])
+            self.assertEqual(card_priv["meta"]["email"], "a***@example.com")
+
+            # 6. gcp_credits_probe._resolve_profile_dir returns "chromium" for dedicated gcp-profile fallback
+            from fleet_hub import gcp_credits_probe
+            with mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=home_dir), mock.patch.dict(
+                sys.modules, {"gflow_cli": None}
+            ):
+                pdir, chan = gcp_credits_probe._resolve_profile_dir()
+                self.assertEqual(pdir, home_dir / ".config" / "ultra-maximizer" / "gcp-profile")
+                self.assertEqual(chan, "chromium")
 
 
 if __name__ == "__main__":

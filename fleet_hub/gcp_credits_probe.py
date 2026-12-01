@@ -162,7 +162,7 @@ def _resolve_profile_dir() -> tuple[Path, str]:
         if cand.exists():
             return cand, ("chrome" if sys_name == "Darwin" else "chromium")
 
-    return dedicated, ("chrome" if sys_name == "Darwin" else "chromium")
+    return dedicated, "chromium"
 
 
 @contextlib.contextmanager
@@ -205,6 +205,7 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     profile_dir, channel = _resolve_profile_dir()
     if login_mode:
         profile_dir = dedicated_dir
+        channel = "chromium"
     is_gflow_profile = (not login_mode) and (profile_dir != dedicated_dir)
     profile_dir.mkdir(parents=True, exist_ok=True)
     try:

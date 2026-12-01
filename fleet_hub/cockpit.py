@@ -6,7 +6,9 @@ import hashlib
 import hmac
 import http.cookies
 import json
+import math
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -55,6 +57,19 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _strip_default_port(netloc: str, scheme: str) -> str:
+    val = (netloc or "").strip().lower()
+    if scheme == "http" and val.endswith(":80"):
+        return val[:-3]
+    if scheme == "https" and val.endswith(":443"):
+        return val[:-4]
+    return val
+
+
+def _safe_compare(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def _sign_session_cookie(token: str, exp_ts: int) -> str:
     sig = hmac.new(
         token.encode("utf-8"),
@@ -68,14 +83,14 @@ def _verify_session_cookie(cookie_val: str, token: str, now_ts: float | None = N
     if not token or not cookie_val or "." not in cookie_val:
         return False
     exp_str, _, sig = cookie_val.partition(".")
-    if not exp_str.isdigit() or not sig:
+    if not exp_str.isascii() or not exp_str.isdigit() or not sig:
         return False
     exp_ts = int(exp_str)
     cur_ts = time.time() if now_ts is None else now_ts
     if exp_ts <= cur_ts:
         return False
     expected = _sign_session_cookie(token, exp_ts)
-    return hmac.compare_digest(f"{exp_ts}.{sig}", expected)
+    return _safe_compare(f"{exp_ts}.{sig}", expected)
 
 
 def _extract_cookie(cookie_header: str, name: str) -> str:
@@ -158,6 +173,7 @@ class CockpitServer:
             )
             requested_host = "127.0.0.1"
         self.bind_host = requested_host
+        self._non_loopback_bound = self.bind_host.lower() not in _LOOPBACK_HOSTS
         self.server = _ReusableThreadingHTTPServer((self.bind_host, port), self._make_handler())
 
     def _is_login_rate_limited(self, client_ip: str) -> bool:
@@ -174,9 +190,18 @@ class CockpitServer:
         now = time.monotonic()
         cutoff = now - LOGIN_WINDOW_SEC
         with self._login_lock:
-            recent = [ts for ts in self._login_failures.get(client_ip, []) if ts >= cutoff]
+            for ip in list(self._login_failures):
+                kept = [ts for ts in self._login_failures[ip] if ts >= cutoff]
+                if kept:
+                    self._login_failures[ip] = kept
+                else:
+                    del self._login_failures[ip]
+            recent = self._login_failures.get(client_ip, [])
             recent.append(now)
             self._login_failures[client_ip] = recent
+            if len(self._login_failures) > 2048:
+                oldest_ip = min(self._login_failures, key=lambda k: self._login_failures[k][-1])
+                self._login_failures.pop(oldest_ip, None)
 
     def _clear_login_failures(self, client_ip: str) -> None:
         with self._login_lock:
@@ -198,16 +223,33 @@ class CockpitServer:
         cockpit = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 15
+
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
             def _send_security_headers(self, *, is_html: bool = False) -> None:
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
-                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Referrer-Policy", "same-origin")
                 self.send_header("Cache-Control", "no-store")
                 if is_html:
                     self.send_header("Content-Security-Policy", _HTML_CSP)
+
+            def _log_reject(self, reason: str, path: str) -> None:
+                peer = str(self.client_address[0]) if self.client_address else "-"
+                host = (self.headers.get("Host") or "-").strip()
+                origin = (self.headers.get("Origin") or "-").strip()
+                sec_fetch = (self.headers.get("Sec-Fetch-Site") or "-").strip()
+                clean_path = urllib.parse.urlsplit(path).path or "/"
+                try:
+                    sys.stderr.write(
+                        f"[cockpit] reject={reason} path={clean_path!r} peer={peer} "
+                        f"host={host!r} origin={origin!r} sec_fetch={sec_fetch!r}\n"
+                    )
+                    sys.stderr.flush()
+                except OSError:
+                    pass
 
             def _send_json(
                 self,
@@ -286,34 +328,49 @@ class CockpitServer:
             def _is_allowed_host(self, runtime: RuntimeSecrets) -> bool:
                 host = (self.headers.get("Host") or "").strip().lower()
                 if not host:
-                    return not runtime.fleet_access_token
-                return host in self._allowed_host_set(runtime)
+                    return (not cockpit._non_loopback_bound) and (not runtime.fleet_access_token)
+                if cockpit._non_loopback_bound and not runtime.remote_access_configured:
+                    return False
+                allowed = self._allowed_host_set(runtime)
+                if host in allowed:
+                    return True
+                if _strip_default_port(host, "http") in allowed:
+                    return True
+                if runtime.fleet_trust_proxy and _strip_default_port(host, "https") in allowed:
+                    return True
+                return False
 
             def _is_same_origin(self, runtime: RuntimeSecrets) -> bool:
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-                if sec_fetch == "cross-site":
+                if sec_fetch in ("cross-site", "same-site"):
                     return False
                 origin = (self.headers.get("Origin") or "").strip().lower()
                 if not origin:
                     return True
+                if origin == "null":
+                    return sec_fetch == "same-origin"
                 parsed_org = urllib.parse.urlsplit(origin)
                 if parsed_org.scheme not in ("http", "https") or parsed_org.path or parsed_org.query or parsed_org.fragment:
                     return False
+                allowed = self._allowed_host_set(runtime)
                 netloc = parsed_org.netloc.lower()
-                if netloc not in self._allowed_host_set(runtime):
+                norm_org = _strip_default_port(netloc, parsed_org.scheme)
+                if netloc not in allowed and norm_org not in allowed:
                     return False
                 host = (self.headers.get("Host") or "").strip().lower()
-                if host and netloc != host:
+                if host and netloc != host and norm_org != _strip_default_port(host, parsed_org.scheme):
                     return False
                 return True
 
             def _is_authenticated(self, runtime: RuntimeSecrets) -> bool:
+                if cockpit._non_loopback_bound and not runtime.remote_access_configured:
+                    return False
                 if not runtime.fleet_access_token:
                     return True
                 auth = (self.headers.get("Authorization") or "").strip()
                 if auth.startswith("Bearer "):
                     supplied = auth[7:].strip()
-                    if supplied and hmac.compare_digest(supplied, runtime.fleet_access_token):
+                    if supplied and _safe_compare(supplied, runtime.fleet_access_token):
                         return True
                 cookie_val = _extract_cookie(self.headers.get("Cookie") or "", SESSION_COOKIE_NAME)
                 if cookie_val and _verify_session_cookie(cookie_val, runtime.fleet_access_token):
@@ -325,9 +382,10 @@ class CockpitServer:
                 if runtime.fleet_trust_proxy and peer in ("127.0.0.1", "::1"):
                     xff = (self.headers.get("X-Forwarded-For") or "").strip()
                     if xff:
-                        first = xff.split(",", 1)[0].strip()
-                        if first:
-                            return first
+                        for entry in reversed(xff.split(",")):
+                            cand = entry.strip()
+                            if cand and cand not in ("127.0.0.1", "::1"):
+                                return cand
                 return peer
 
             def _read_body(self) -> str:
@@ -357,6 +415,8 @@ class CockpitServer:
                         self.rfile.readline(1024)
                     return b"".join(chunks).decode("utf-8", errors="replace")
                 raw_len = (self.headers.get("Content-Length") or "0").strip()
+                if not raw_len.isascii() or not raw_len.isdigit():
+                    raise ValueError("invalid_content_length")
                 length = int(raw_len)
                 if length < 0 or length > MAX_BODY_BYTES:
                     raise ValueError("invalid_content_length")
@@ -365,9 +425,16 @@ class CockpitServer:
             def do_GET(self) -> None:
                 runtime = load_secrets()
                 if not self._is_allowed_host(runtime):
+                    self._log_reject("forbidden_host", self.path)
                     self._send_json(403, {"ok": False, "error": "forbidden_host"})
                     return
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/favicon.ico":
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self._send_security_headers()
+                    self.end_headers()
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 privacy_q = qs.get("privacy", [""])[0]
                 privacy = True if privacy_q == "1" else (False if privacy_q == "0" else None)
@@ -375,7 +442,7 @@ class CockpitServer:
                 lang = lang_q if lang_q in ("zh", "en") else None
 
                 if parsed.path == "/api/health":
-                    if runtime.fleet_access_token and not self._is_authenticated(runtime):
+                    if (runtime.fleet_access_token or cockpit._non_loopback_bound) and not self._is_authenticated(runtime):
                         self._send_json(200, {"ok": True, "auth_required": True})
                         return
                     self._send_json(
@@ -476,16 +543,26 @@ class CockpitServer:
 
             def do_POST(self) -> None:
                 runtime = load_secrets()
+                parsed = urllib.parse.urlparse(self.path)
                 ctype = self.headers.get("Content-Type", "")
                 is_json = "application/json" in ctype
 
                 if not self._is_allowed_host(runtime):
+                    self._log_reject("forbidden_host", parsed.path)
                     self._send_json(403, {"ok": False, "error": "forbidden_host"})
                     return
 
                 if not self._is_same_origin(runtime):
+                    self._log_reject("forbidden_origin", parsed.path)
                     if is_json:
                         self._send_json(403, {"ok": False, "error": "forbidden_origin"})
+                    elif parsed.path == "/login" or not self._is_authenticated(runtime):
+                        msg_403 = (
+                            "非法请求来源，请刷新页面后重试"
+                            if runtime.ui_lang == "zh"
+                            else "Forbidden request origin; refresh and retry"
+                        )
+                        self._send_html(403, render_login_page(lang=runtime.ui_lang, error_msg=msg_403))
                     else:
                         self._redirect("/?ok=0&msg=" + urllib.parse.quote("非法请求来源"))
                     return
@@ -510,8 +587,10 @@ class CockpitServer:
                     parsed_qs = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
                     form = {k: v[0] for k, v in parsed_qs.items()}
 
-                parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/login":
+                    if cockpit._non_loopback_bound and not runtime.remote_access_configured:
+                        self._send_json(403, {"ok": False, "error": "remote_token_unconfigured"})
+                        return
                     if not runtime.fleet_access_token:
                         if is_json:
                             self._send_json(200, {"ok": True})
@@ -520,15 +599,17 @@ class CockpitServer:
                         return
                     client_ip = self._client_ip(runtime)
                     if cockpit._is_login_rate_limited(client_ip):
+                        self._log_reject("too_many_attempts", parsed.path)
                         if is_json:
                             self._send_json(429, {"ok": False, "error": "too_many_attempts"})
                         else:
                             msg_429 = "尝试次数过多，请 5 分钟后再试" if runtime.ui_lang == "zh" else "Too many attempts. Try again in 5 minutes."
                             self._send_html(429, render_login_page(lang=runtime.ui_lang, error_msg=msg_429))
                         return
-                    supplied_token = str(form.get("token") or "")
-                    if not supplied_token or not hmac.compare_digest(supplied_token, runtime.fleet_access_token):
+                    supplied_token = str(form.get("token") or "").strip()
+                    if not supplied_token or not _safe_compare(supplied_token, runtime.fleet_access_token):
                         cockpit._record_login_failure(client_ip)
+                        self._log_reject("invalid_token", parsed.path)
                         if is_json:
                             self._send_json(401, {"ok": False, "error": "invalid_token"})
                         else:
@@ -550,11 +631,14 @@ class CockpitServer:
                     return
 
                 if not self._is_authenticated(runtime):
-                    self._send_json(
-                        401,
-                        {"ok": False, "error": "unauthorized"},
-                        extra_headers=[("WWW-Authenticate", "Bearer")],
-                    )
+                    if is_json:
+                        self._send_json(
+                            401,
+                            {"ok": False, "error": "unauthorized"},
+                            extra_headers=[("WWW-Authenticate", "Bearer")],
+                        )
+                    else:
+                        self._redirect("/login", code=303)
                     return
 
                 def _home_redirect_url(ok_val: str, msg_val: str) -> str:
@@ -577,7 +661,7 @@ class CockpitServer:
 
                 expected_csrf = cockpit.db.get_or_create_csrf_token()
                 supplied_csrf = form.get("csrf")
-                if not isinstance(supplied_csrf, str) or not hmac.compare_digest(supplied_csrf, expected_csrf):
+                if not isinstance(supplied_csrf, str) or not _safe_compare(supplied_csrf, expected_csrf):
                     if is_json:
                         self._send_json(403, {"ok": False, "error": "invalid_csrf"})
                     else:
@@ -710,8 +794,8 @@ class CockpitServer:
                 continue
             try:
                 num = float(raw_val)
-                if num < 0:
-                    return False, f"{key} 不能为负数"
+                if not math.isfinite(num) or num < 0:
+                    return False, f"{key} 必须是合法非负数字"
                 patch[key] = f"{num:g}"
             except ValueError:
                 return False, f"{key} 必须是合法数字"

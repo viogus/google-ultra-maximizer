@@ -596,6 +596,9 @@ def _probe_flow_genie(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
             badge_en = f"🟡 Snapshot ({fetched_short})"
             badge_tone = "stale"
         denom = max(float(secrets.flow_monthly_credits), 1.0)
+        meta_out = dict(snap)
+        if privacy and meta_out.get("email"):
+            meta_out["email"] = mask_email(str(meta_out["email"]), privacy=True)
         return {
             "pool": "flow_credits",
             "title": "Google Flow + Project Genie",
@@ -608,7 +611,7 @@ def _probe_flow_genie(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
             "detail": f"{email} · 本月剩余 {days_left} 天清零",
             "detail_en": f"{email_en} · {days_left}d left until month-end expiry",
             "pct": min(100.0, (credits / max(denom, 1.0)) * 100.0),
-            "meta": snap,
+            "meta": meta_out,
         }
 
     if busy_locked:

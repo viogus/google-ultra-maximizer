@@ -1270,6 +1270,7 @@ async function sendTestAlert(btn, endpoint) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ csrf: CSRF_TOKEN }),
     });
+    if (resp.status === 401) { window.location.href = '/login'; return; }
     const data = await resp.json().catch(() => ({ ok: resp.ok, message: resp.statusText }));
     showToast(data.message || (data.ok ? 'OK' : 'Error'), !!data.ok);
   } catch (err) {
@@ -1299,6 +1300,7 @@ document.querySelectorAll('form[data-async="1"]').forEach((form) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (resp.status === 401) { window.location.href = '/login'; return; }
       const data = await resp.json().catch(() => ({ ok: resp.ok, message: resp.statusText }));
       const msgText = data.message || (data.ok ? 'Done' : 'Error');
       showToast(msgText, !!data.ok);
@@ -1670,6 +1672,7 @@ async function starInPlace() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ csrf: CSRF_TOKEN }),
     });
+    if (resp.status === 401) { window.location.href = '/login'; return; }
     const data = await resp.json().catch(() => ({ ok: false, fallback_url: GITHUB_REPO_URL }));
     if (data.ok && data.starred) {
       _starStorageSet(STAR_DONE_KEY, true);
@@ -1884,6 +1887,7 @@ async function checkForUpdates(force = true) {
   }
   try {
     const resp = await fetch('/api/update-status' + (force ? '?force=1' : ''));
+    if (resp.status === 401) { window.location.href = '/login'; return; }
     const info = await resp.json().catch(() => null);
     if (!info || !info.ok) {
       showToast(UPDATE_I18N.offline, false);
@@ -1929,6 +1933,7 @@ async function runSelfUpdate() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ csrf: CSRF_TOKEN }),
     });
+    if (resp.status === 401) { window.location.href = '/login'; return; }
     const data = await resp.json().catch(() => ({ ok: resp.ok, message: resp.statusText }));
     const msgText = data.message || (data.ok ? 'Updated' : 'Update failed');
     if (data.ok && data.restarting) {
