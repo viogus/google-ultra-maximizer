@@ -188,7 +188,11 @@ if [ "${WITH_WHEELS}" -eq 1 ]; then
 
   if command -v npm >/dev/null 2>&1; then
     echo "  -> Installing vercel-labs/agent-desktop@${AGENT_DESKTOP_NPM_VERSION} and antigravity-usage@${ANTIGRAVITY_USAGE_NPM_VERSION} via npm..."
-    npm install -g --prefix "${NPM_PREFIX}" \
+    NPM_EXTRA_ARGS=()
+    if npm install --help 2>&1 | grep -q -- '--allow-scripts'; then
+      NPM_EXTRA_ARGS+=(--allow-scripts=agent-desktop)
+    fi
+    npm install -g --prefix "${NPM_PREFIX}" ${NPM_EXTRA_ARGS[@]+"${NPM_EXTRA_ARGS[@]}"} \
       "agent-desktop@${AGENT_DESKTOP_NPM_VERSION}" \
       "antigravity-usage@${ANTIGRAVITY_USAGE_NPM_VERSION}" || \
       echo "  [warn] npm wheel installation failed."

@@ -127,6 +127,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "upd_latest": "当前已是最新版本",
         "upd_offline": "检查更新失败（无法连接 GitHub）",
         "upd_behind": "领先本地 {n} 个提交",
+        "btn_logout": "退出",
     },
     "en": {
         "page_title": "Google AI Ultra Maximizer",
@@ -207,6 +208,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "upd_latest": "Already up to date",
         "upd_offline": "Update check failed (GitHub unreachable)",
         "upd_behind": "{n} new commit(s) on main",
+        "btn_logout": "Sign Out",
     },
 }
 
@@ -2418,6 +2420,13 @@ def render_cockpit_page(
 
     privacy_icon = ICONS["eye_off"] if privacy else ICONS["eye"]
     privacy_label = t["btn_privacy_off"] if privacy else t["btn_privacy_on"]
+    logout_html = (
+        f'<form method="POST" action="/logout" style="margin:0">'
+        f'<input type="hidden" name="csrf" value="{html.escape(csrf_token)}">'
+        f'<button class="btn ghost" type="submit">{html.escape(t["btn_logout"])}</button></form>'
+        if runtime.fleet_access_token
+        else ""
+    )
 
     return f"""<!doctype html>
 <html lang="{ 'en' if is_en else 'zh-CN' }">
@@ -2462,6 +2471,7 @@ def render_cockpit_page(
       <a class="btn ghost" href="/?privacy={next_privacy}&lang={use_lang}">{privacy_icon} <span>{html.escape(privacy_label)}</span></a>
       <a class="btn ghost" href="/?privacy={priv_val}&lang={other_lang}">{ICONS['globe']} <span>{lang_label}</span></a>
       <button class="btn ghost" type="button" id="themeBtn" onclick="toggleTheme()" title="{html.escape(t['btn_theme_title'])}" aria-label="{html.escape(t['btn_theme_title'])}">{ICONS['sun']}{ICONS['moon']}</button>
+      {logout_html}
     </div>
   </div>
 </header>
@@ -2643,5 +2653,84 @@ def render_cockpit_page(
 <script>
 {js_block}
 </script>
+</body>
+</html>"""
+
+
+def render_login_page(lang: str = "zh", error_msg: str = "") -> str:
+    """Render standalone token login page when remote access auth is enabled."""
+    is_en = str(lang or "").lower() == "en"
+    title = "Google AI Ultra Maximizer"
+    heading = "Cockpit Access Required" if is_en else "驾驶舱访问验证"
+    desc = (
+        "Enter the access token from `ultra remote status --show-token` or secrets.env."
+        if is_en
+        else "请输入访问令牌（可在终端执行 `ultra remote status --show-token` 或查看 secrets.env）。"
+    )
+    placeholder = "Access Token" if is_en else "输入访问令牌"
+    submit_label = "Unlock Cockpit" if is_en else "解锁驾驶舱"
+    err_html = (
+        f'<div class="err" role="alert">{html.escape(error_msg)}</div>'
+        if error_msg
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="{'en' if is_en else 'zh-CN'}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<title>{html.escape(title)} · {html.escape(heading)}</title>
+<style>
+:root {{
+  --bg: #0b101b; --card: #121a2b; --fg: #e6edf7; --muted: #8ea0b8;
+  --border: rgba(148,163,184,0.18); --accent: #38bdf8; --err-bg: rgba(239,68,68,0.14); --err-fg: #fca5a5;
+}}
+@media (prefers-color-scheme: light) {{
+  :root {{
+    --bg: #f4f6fb; --card: #ffffff; --fg: #0f172a; --muted: #475569;
+    --border: rgba(15,23,42,0.12); --accent: #0284c7; --err-bg: rgba(220,38,38,0.09); --err-fg: #b91c1c;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  padding: 20px; background: var(--bg); color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}}
+.card {{
+  width: 100%; max-width: 400px; padding: 28px 24px; border-radius: 16px;
+  background: var(--card); border: 1px solid var(--border);
+  box-shadow: 0 20px 50px rgba(0,0,0,0.28);
+}}
+.brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 14px; font-weight: 600; font-size: 14px; color: var(--muted); }}
+h1 {{ margin: 0 0 8px; font-size: 20px; font-weight: 650; }}
+p {{ margin: 0 0 18px; font-size: 13px; line-height: 1.55; color: var(--muted); }}
+.err {{
+  margin: 0 0 14px; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+  background: var(--err-bg); color: var(--err-fg); border: 1px solid currentColor;
+}}
+input[type="password"] {{
+  width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid var(--border);
+  background: transparent; color: var(--fg); font-size: 14px; margin-bottom: 14px;
+}}
+input[type="password"]:focus {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+button {{
+  width: 100%; padding: 11px 16px; border: 0; border-radius: 10px; font-size: 14px;
+  font-weight: 600; cursor: pointer; background: var(--accent); color: #ffffff;
+}}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand">{ICONS['bolt']} <span>{html.escape(title)}</span></div>
+  <h1>{html.escape(heading)}</h1>
+  <p>{html.escape(desc)}</p>
+  {err_html}
+  <form method="POST" action="/login">
+    <input type="password" name="token" placeholder="{html.escape(placeholder)}" autocomplete="current-password" autofocus required />
+    <button type="submit">{html.escape(submit_label)}</button>
+  </form>
+</main>
 </body>
 </html>"""

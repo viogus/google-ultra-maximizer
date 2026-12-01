@@ -148,6 +148,10 @@ class RuntimeSecrets:
     gemini_paid_api_key: str = ""
     gemini_triage_model: str = "gemini-2.5-flash"
     fleet_port: int = 7788
+    fleet_bind_host: str = "127.0.0.1"
+    fleet_access_token: str = ""
+    fleet_allowed_hosts: str = ""
+    fleet_trust_proxy: bool = False
     scan_interval_sec: int = 8
     debounce_sec: int = 10
     max_concurrency: int = 3
@@ -184,6 +188,26 @@ class RuntimeSecrets:
     @property
     def paid_api_enabled(self) -> bool:
         return bool(self.gemini_paid_api_key)
+
+    @property
+    def remote_access_configured(self) -> bool:
+        return len(self.fleet_access_token) >= 16
+
+    def allowed_hosts_list(self) -> list[str]:
+        """Return sanitized, deduplicated remote Host allowlist entries."""
+        hosts: list[str] = []
+        for raw in re.split(r"[,;\n]+", self.fleet_allowed_hosts or ""):
+            item = raw.strip().lower()
+            for prefix in ("https://", "http://"):
+                if item.startswith(prefix):
+                    item = item[len(prefix) :]
+                    break
+            item = item.rstrip("/")
+            if not item or item == "*" or any(ch.isspace() for ch in item) or "/" in item:
+                continue
+            if item not in hosts:
+                hosts.append(item)
+        return hosts
 
 
 def load_secrets(secrets_path: Path = SECRETS_ENV_PATH) -> RuntimeSecrets:
@@ -227,6 +251,10 @@ def load_secrets(secrets_path: Path = SECRETS_ENV_PATH) -> RuntimeSecrets:
         gemini_paid_api_key=_get("GEMINI_PAID_API_KEY"),
         gemini_triage_model=_get("GEMINI_TRIAGE_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash",
         fleet_port=_int("FLEET_PORT", 7788),
+        fleet_bind_host=_get("FLEET_BIND_HOST", "127.0.0.1") or "127.0.0.1",
+        fleet_access_token=_get("FLEET_ACCESS_TOKEN"),
+        fleet_allowed_hosts=_get("FLEET_ALLOWED_HOSTS"),
+        fleet_trust_proxy=_bool("FLEET_TRUST_PROXY", False),
         scan_interval_sec=_int("FLEET_SCAN_INTERVAL_SEC", 8),
         debounce_sec=_int("FLEET_DEBOUNCE_SEC", 10),
         max_concurrency=_int("FLEET_MAX_CONCURRENCY", 3),

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
+import re
+import secrets as py_secrets
+import socket
+import subprocess
 import sys
 from pathlib import Path
 
 from .approval_md import render_approval_center
 from .bridges import collect_bridge_statuses, run_wakeup_trigger
-from .config import detect_ai_hub, load_secrets
+from .config import SECRETS_ENV_PATH, detect_ai_hub, load_secrets, save_settings_patch
 from .daemon import register_delivery, run_daemon, scan_once
 from .db import FleetDB
 from .notifier import send_test_message
@@ -43,7 +48,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Linked Repos    : {len(repos)}")
     print(f"Triage Engine   : {'Paid Gemini API (' + secrets.gemini_triage_model + ')' if secrets.paid_api_enabled else 'Zero-Token Rules'}")
     print(f"Notifier        : {'Apprise (' + str(len(secrets.all_notify_urls())) + ' channel)' if secrets.notify_enabled else 'Not configured'}")
-    print(f"Cockpit URL     : http://127.0.0.1:{secrets.fleet_port}")
+    is_priv = bool(getattr(args, "privacy", False)) or secrets.fleet_privacy_mode
+    cockpit_urls = [f"http://127.0.0.1:{secrets.fleet_port}"]
+    if secrets.fleet_bind_host.lower() not in ("127.0.0.1", "localhost", "::1", "[::1]") and secrets.remote_access_configured:
+        if is_priv:
+            cockpit_urls.append(f"http://<redacted>:{secrets.fleet_port}")
+        else:
+            for rh in secrets.allowed_hosts_list():
+                has_port = ":" in rh and not (rh.startswith("[") and rh.endswith("]"))
+                cockpit_urls.append(f"http://{rh if has_port else f'{rh}:{secrets.fleet_port}'}")
+    print(f"Cockpit URL     : {' · '.join(cockpit_urls)}")
     print("\n--- Native Runtime & Wheels ---")
     for b in snap["bridges"]:
         print(f"  {b['id']:15s}: {b['status']} | {b['detail']}")
@@ -211,6 +225,178 @@ def cmd_check_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def _detect_lan_hosts() -> list[str]:
+    """Discover non-loopback local IPv4 addresses and mDNS/hostname for remote access allowlist."""
+    hosts: list[str] = []
+
+    def _add(val: str) -> None:
+        item = val.strip().lower()
+        if not item or item.startswith(("127.", "169.254.", "0.")):
+            return
+        if item not in hosts:
+            hosts.append(item)
+
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        try:
+            proc = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0:
+                for ip in re.findall(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", proc.stdout):
+                    _add(ip)
+        except (subprocess.SubprocessError, OSError):
+            pass
+    else:
+        try:
+            proc = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0:
+                for tok in proc.stdout.split():
+                    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", tok):
+                        _add(tok)
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    for probe_target in (("10.255.255.255", 1), ("1.1.1.1", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(probe_target)
+            _add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    if sys_name == "Darwin":
+        try:
+            proc = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=3)
+            local_name = proc.stdout.strip()
+            if proc.returncode == 0 and local_name:
+                _add(f"{local_name}.local")
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    raw_host = socket.gethostname().strip()
+    if raw_host and "." in raw_host and not raw_host.lower().endswith(".localhost"):
+        _add(raw_host)
+    elif raw_host and not raw_host.lower().endswith(".local"):
+        _add(f"{raw_host}.local")
+
+    return hosts
+
+
+def _clean_allow_host_entries(raw_items: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for chunk in raw_items:
+        for raw in re.split(r"[,;\n]+", chunk or ""):
+            item = raw.strip().lower()
+            for prefix in ("https://", "http://"):
+                if item.startswith(prefix):
+                    item = item[len(prefix) :]
+                    break
+            item = item.rstrip("/")
+            if not item or item == "*" or any(ch.isspace() for ch in item) or "/" in item:
+                continue
+            if item not in cleaned:
+                cleaned.append(item)
+    return cleaned
+
+
+def _format_cockpit_urls(hosts: list[str], port: int) -> list[str]:
+    urls = [f"http://127.0.0.1:{port}"]
+    for h in hosts:
+        has_port = ":" in h and not (h.startswith("[") and h.endswith("]"))
+        urls.append(f"http://{h if has_port else f'{h}:{port}'}")
+    return urls
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    action = args.remote_action
+    secrets = load_secrets()
+
+    if action == "status":
+        enabled = secrets.fleet_bind_host.lower() not in ("127.0.0.1", "localhost", "::1", "[::1]") and secrets.remote_access_configured
+        hosts = secrets.allowed_hosts_list()
+        print(f"Remote Access   : {'ENABLED' if enabled else 'DISABLED (loopback only)'}")
+        print(f"Bind Host       : {secrets.fleet_bind_host}:{secrets.fleet_port}")
+        print(f"Allowed Hosts   : {', '.join(hosts) if hosts else '(loopback only)'}")
+        print(f"Trust Proxy     : {'1' if secrets.fleet_trust_proxy else '0'}")
+        if secrets.fleet_access_token:
+            tok_disp = secrets.fleet_access_token if getattr(args, "show_token", False) else f"<configured, {len(secrets.fleet_access_token)} chars>"
+        else:
+            tok_disp = "<unset>"
+        print(f"Access Token    : {tok_disp}")
+        print(f"Secrets Path    : {SECRETS_ENV_PATH}")
+        if enabled:
+            print("URLs            :")
+            for u in _format_cockpit_urls(hosts, secrets.fleet_port):
+                print(f"  - {u}")
+        return 0
+
+    if action == "enable":
+        bind_host = (args.bind_host or "0.0.0.0").strip()
+        if any(ch.isspace() or ch in ("\r", "\n", "\x00") for ch in bind_host):
+            print("Invalid bind host", file=sys.stderr)
+            return 1
+        merged_hosts: list[str] = []
+        for h in [*_detect_lan_hosts(), *secrets.allowed_hosts_list(), *_clean_allow_host_entries(args.allow_host or [])]:
+            if h not in merged_hosts:
+                merged_hosts.append(h)
+
+        generated = False
+        token = secrets.fleet_access_token
+        if len(token) < 16:
+            token = py_secrets.token_urlsafe(24)
+            generated = True
+
+        trust_proxy = "1" if (getattr(args, "trust_proxy", False) or secrets.fleet_trust_proxy) else "0"
+        save_settings_patch(
+            {
+                "FLEET_BIND_HOST": bind_host,
+                "FLEET_ALLOWED_HOSTS": ",".join(merged_hosts),
+                "FLEET_ACCESS_TOKEN": token,
+                "FLEET_TRUST_PROXY": trust_proxy,
+            }
+        )
+        if not getattr(args, "no_restart", False):
+            ok, msg = manage_service("install")
+            print(msg)
+            if not ok:
+                return 1
+        print(f"Remote access enabled on {bind_host}:{secrets.fleet_port}")
+        print(f"Secrets saved in: {SECRETS_ENV_PATH} (chmod 600)")
+        if generated:
+            print(f"Generated Access Token: {token}")
+        else:
+            print("Access Token: kept existing token (run `ultra remote status --show-token` to view)")
+        print("Accessible URLs:")
+        for u in _format_cockpit_urls(merged_hosts, secrets.fleet_port):
+            print(f"  - {u}")
+        return 0
+
+    if action == "rotate-token":
+        new_token = py_secrets.token_urlsafe(24)
+        save_settings_patch({"FLEET_ACCESS_TOKEN": new_token})
+        print(f"Rotated Access Token (saved to {SECRETS_ENV_PATH}): {new_token}")
+        print("Previous browser sessions are now invalid.")
+        return 0
+
+    # disable
+    save_settings_patch(
+        {
+            "FLEET_BIND_HOST": "127.0.0.1",
+            "FLEET_ALLOWED_HOSTS": "",
+            "FLEET_ACCESS_TOKEN": "",
+            "FLEET_TRUST_PROXY": "0",
+        }
+    )
+    if not getattr(args, "no_restart", False) and manage_service("status")[0]:
+        ok, msg = manage_service("install")
+        print(msg)
+        if not ok:
+            return 1
+    print("Remote access disabled; cockpit reverted to loopback 127.0.0.1 only.")
+    return 0
+
+
 def cmd_update(_args: argparse.Namespace) -> int:
     ok, msg, meta = perform_self_update(FleetDB(), load_secrets(), schedule_restart=False)
     print(msg)
@@ -299,6 +485,27 @@ def main() -> int:
 
     p_upd = sub.add_parser("update", help="Fast-forward local repository from GitHub and restart background service")
     p_upd.set_defaults(func=cmd_update)
+
+    p_rem = sub.add_parser("remote", help="Configure fail-closed remote cockpit access & token auth")
+    rem_sub = p_rem.add_subparsers(dest="remote_action", required=True)
+
+    p_rem_st = rem_sub.add_parser("status", help="Show remote access configuration and active URLs")
+    p_rem_st.add_argument("--show-token", action="store_true", help="Print the configured FLEET_ACCESS_TOKEN")
+    p_rem_st.set_defaults(func=cmd_remote)
+
+    p_rem_en = rem_sub.add_parser("enable", help="Bind non-loopback interface with token auth & Host allowlist")
+    p_rem_en.add_argument("--bind-host", default="0.0.0.0", help="Listen IP (default: 0.0.0.0)")
+    p_rem_en.add_argument("--allow-host", action="append", default=[], help="Extra allowed Host/domain (repeatable or comma-separated)")
+    p_rem_en.add_argument("--trust-proxy", action="store_true", help="Trust X-Forwarded-Proto/For from loopback reverse proxy")
+    p_rem_en.add_argument("--no-restart", action="store_true", help="Update config without installing/restarting service")
+    p_rem_en.set_defaults(func=cmd_remote)
+
+    p_rem_rot = rem_sub.add_parser("rotate-token", help="Generate a new FLEET_ACCESS_TOKEN (invalidates old cookies)")
+    p_rem_rot.set_defaults(func=cmd_remote)
+
+    p_rem_dis = rem_sub.add_parser("disable", help="Disable remote access and revert to 127.0.0.1 loopback only")
+    p_rem_dis.add_argument("--no-restart", action="store_true", help="Update config without restarting service")
+    p_rem_dis.set_defaults(func=cmd_remote)
 
     args = parser.parse_args()
     return args.func(args)

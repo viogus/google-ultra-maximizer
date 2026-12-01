@@ -182,7 +182,7 @@ def run_daemon() -> None:
     signal.signal(signal.SIGTERM, _stop_handler)
     signal.signal(signal.SIGINT, _stop_handler)
 
-    cockpit = CockpitServer(db, ai_hub, port=secrets.fleet_port)
+    cockpit = CockpitServer(db, ai_hub, port=secrets.fleet_port, bind_host=secrets.fleet_bind_host)
     http_thread = threading.Thread(target=cockpit.serve_forever, daemon=True, name="fleet-cockpit")
     http_thread.start()
 

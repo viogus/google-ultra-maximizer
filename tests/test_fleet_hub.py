@@ -1848,6 +1848,219 @@ class TestFleetHub(unittest.TestCase):
             self.assertFalse(boot_home.exists())
             self.assertFalse(boot_ws.exists())
 
+    def test_remote_access_fail_closed_auth_and_launchd_retry(self) -> None:
+        import subprocess
+        from fleet_hub.service_manager import _macos_service_action
+
+        with tempfile.TemporaryDirectory(prefix="fleet-remote-") as td:
+            root = Path(td)
+            db = FleetDB(root / "test.sqlite")
+            ai_hub = root / "AI-Projects"
+            ai_hub.mkdir()
+
+            # 1. Fail-closed: non-loopback bind without >=16-char token falls back to 127.0.0.1
+            for bad_tok in ("", "short-token"):
+                with mock.patch("fleet_hub.cockpit.load_secrets", return_value=RuntimeSecrets(fleet_access_token=bad_tok)):
+                    c_refused = CockpitServer(db, ai_hub, port=0, bind_host="0.0.0.0")
+                    try:
+                        self.assertEqual(c_refused.bind_host, "127.0.0.1")
+                    finally:
+                        c_refused.shutdown()
+            events = db.recent_events(10)
+            self.assertTrue(any(ev["event_type"] == "REMOTE_BIND_REFUSED" for ev in events))
+
+            # 2. Remote auth flow: Host allowlist, Bearer, cookie session, brute-force limit, proxy HTTPS, logout
+            token = "super-secret-remote-token-123456"
+            remote_sec = RuntimeSecrets(
+                fleet_bind_host="0.0.0.0",
+                fleet_access_token=token,
+                fleet_allowed_hosts="10.0.0.5,cockpit.example.test",
+                fleet_trust_proxy=True,
+            )
+            fake_snap = {"pools": [], "advisor": [], "bridges": [], "lens": None}
+            with mock.patch("fleet_hub.cockpit.load_secrets", return_value=remote_sec), mock.patch(
+                "fleet_hub.cockpit.collect_cockpit_snapshot", return_value=fake_snap
+            ):
+                c = CockpitServer(db, ai_hub, port=0, bind_host="127.0.0.1")
+                port = c.server.server_address[1]
+                t = threading.Thread(target=c.serve_forever, daemon=True)
+                t.start()
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+
+                    # Unauthenticated GET / -> 302 /login
+                    conn.request("GET", "/", headers={"Host": "cockpit.example.test"})
+                    r_root = conn.getresponse()
+                    r_root.read()
+                    self.assertEqual(r_root.status, 302)
+                    self.assertEqual(r_root.getheader("Location"), "/login")
+
+                    # Unauthenticated GET /api/state -> 401 + WWW-Authenticate: Bearer
+                    conn.request("GET", "/api/state", headers={"Host": "cockpit.example.test"})
+                    r_state = conn.getresponse()
+                    r_state.read()
+                    self.assertEqual(r_state.status, 401)
+                    self.assertEqual(r_state.getheader("WWW-Authenticate"), "Bearer")
+
+                    # Unauthenticated GET /api/health -> minimal public payload
+                    conn.request("GET", "/api/health", headers={"Host": "cockpit.example.test"})
+                    r_health = conn.getresponse()
+                    health_data = json.loads(r_health.read().decode("utf-8"))
+                    self.assertEqual(r_health.status, 200)
+                    self.assertEqual(health_data, {"ok": True, "auth_required": True})
+                    self.assertNotIn("paid_api_enabled", health_data)
+
+                    # Disallowed Host -> 403
+                    conn.request("GET", "/api/health", headers={"Host": "evil.example:7788"})
+                    r_evil = conn.getresponse()
+                    r_evil.read()
+                    self.assertEqual(r_evil.status, 403)
+
+                    # Bearer auth works with allowed Host
+                    conn.request(
+                        "GET",
+                        "/api/state",
+                        headers={"Host": "cockpit.example.test", "Authorization": f"Bearer {token}"},
+                    )
+                    r_bearer = conn.getresponse()
+                    r_bearer.read()
+                    self.assertEqual(r_bearer.status, 200)
+
+                    # Brute-force limit on POST /login (10 failures -> 401, 11th -> 429)
+                    for _ in range(10):
+                        conn.request(
+                            "POST",
+                            "/login",
+                            body=urllib.parse.urlencode({"token": "wrong-token"}),
+                            headers={
+                                "Host": "cockpit.example.test",
+                                "Origin": "http://cockpit.example.test",
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                        )
+                        r_bad = conn.getresponse()
+                        r_bad.read()
+                        self.assertEqual(r_bad.status, 401)
+
+                    conn.request(
+                        "POST",
+                        "/login",
+                        body=urllib.parse.urlencode({"token": "wrong-token"}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "http://cockpit.example.test",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_429 = conn.getresponse()
+                    r_429.read()
+                    self.assertEqual(r_429.status, 429)
+
+                    # Valid login from fresh proxied client IP sets Secure HttpOnly SameSite=Lax cookie
+                    conn.request(
+                        "POST",
+                        "/login",
+                        body=urllib.parse.urlencode({"token": token}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "https://cockpit.example.test",
+                            "X-Forwarded-For": "10.0.0.99",
+                            "X-Forwarded-Proto": "https",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_ok = conn.getresponse()
+                    r_ok.read()
+                    self.assertEqual(r_ok.status, 303)
+                    self.assertEqual(r_ok.getheader("Location"), "/")
+                    set_cookie = r_ok.getheader("Set-Cookie") or ""
+                    self.assertIn("fleet_session=", set_cookie)
+                    self.assertIn("HttpOnly", set_cookie)
+                    self.assertIn("SameSite=Lax", set_cookie)
+                    self.assertIn("Secure", set_cookie)
+                    cookie_pair = set_cookie.split(";", 1)[0]
+
+                    # Cookie unlocks GET / (with /logout button) and GET /api/state
+                    conn.request("GET", "/", headers={"Host": "cockpit.example.test", "Cookie": cookie_pair})
+                    r_page = conn.getresponse()
+                    page_html = r_page.read().decode("utf-8")
+                    self.assertEqual(r_page.status, 200)
+                    self.assertIn("/logout", page_html)
+
+                    conn.request("GET", "/api/state", headers={"Host": "10.0.0.5", "Cookie": cookie_pair})
+                    r_api = conn.getresponse()
+                    r_api.read()
+                    self.assertEqual(r_api.status, 200)
+
+                    # POST /logout clears session cookie
+                    conn.request(
+                        "POST",
+                        "/logout",
+                        body=urllib.parse.urlencode({"csrf": c.csrf_token}),
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "Origin": "https://cockpit.example.test",
+                            "X-Forwarded-Proto": "https",
+                            "Cookie": cookie_pair,
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    r_out = conn.getresponse()
+                    r_out.read()
+                    self.assertEqual(r_out.status, 303)
+                    out_cookie = r_out.getheader("Set-Cookie") or ""
+                    self.assertIn("Max-Age=0", out_cookie)
+
+                    # Web settings endpoint cannot mutate network exposure or remote token keys
+                    sec_file = root / "secrets.env"
+                    sec_file.write_text("FLEET_PORT=7788\n", encoding="utf-8")
+                    with mock.patch(
+                        "fleet_hub.cockpit.save_settings_patch",
+                        side_effect=lambda patch: save_settings_patch(patch, sec_file),
+                    ):
+                        c.apply_settings_form(
+                            {
+                                "FLEET_BIND_HOST": "0.0.0.0",
+                                "FLEET_ACCESS_TOKEN": "hacked-token-value",
+                                "FLEET_ALLOWED_HOSTS": "evil.com",
+                                "FLEET_TRUST_PROXY": "1",
+                                "PAID_API_MONTHLY_USD": "50",
+                            }
+                        )
+                    saved_txt = sec_file.read_text(encoding="utf-8")
+                    self.assertNotIn("FLEET_BIND_HOST", saved_txt)
+                    self.assertNotIn("FLEET_ACCESS_TOKEN", saved_txt)
+                    self.assertNotIn("FLEET_ALLOWED_HOSTS", saved_txt)
+                    self.assertNotIn("FLEET_TRUST_PROXY", saved_txt)
+                    conn.close()
+                finally:
+                    c.shutdown()
+                    t.join(timeout=2)
+
+            # 3. LaunchAgent install waits for bootout teardown and retries bootstrap once
+            plist_out = root / "io.retry.plist"
+            home_dir = root / "home"
+            home_dir.mkdir()
+            seq = [
+                subprocess.CompletedProcess([], 0, "", ""),   # bootout
+                subprocess.CompletedProcess([], 0, "", ""),   # print -> still loaded
+                subprocess.CompletedProcess([], 113, "", ""), # print -> unloaded
+                subprocess.CompletedProcess([], 5, "", "Bootstrap failed: 5: Input/output error"),  # bootstrap try 1
+                subprocess.CompletedProcess([], 0, "", ""),   # bootstrap try 2
+            ]
+            with mock.patch("fleet_hub.service_manager.Path.home", return_value=home_dir), mock.patch(
+                "fleet_hub.service_manager._detect_macos_plist", return_value=("io.retry", plist_out)
+            ), mock.patch(
+                "fleet_hub.service_manager.load_secrets", return_value=RuntimeSecrets()
+            ), mock.patch(
+                "fleet_hub.service_manager.time.sleep"
+            ), mock.patch(
+                "fleet_hub.service_manager.subprocess.run", side_effect=seq
+            ) as m_sub:
+                ok_retry, msg_retry = _macos_service_action("install")
+                self.assertTrue(ok_retry, msg_retry)
+                self.assertEqual(m_sub.call_count, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ import plistlib
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -150,8 +151,19 @@ def _macos_service_action(action: str) -> tuple[bool, str]:
     plist_bytes = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=False)
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True, text=True)
+    for _ in range(15):
+        chk = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True, text=True)
+        if chk.returncode != 0:
+            break
+        time.sleep(0.2)
     plist_path.write_bytes(plist_bytes)
-    boot = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True, text=True)
+    boot = subprocess.CompletedProcess([], 1, "", "")
+    for attempt in range(3):
+        boot = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True, text=True)
+        if boot.returncode == 0:
+            break
+        if attempt < 2:
+            time.sleep(0.5)
     if boot.returncode != 0:
         return False, f"Failed to load {plist_path}: {boot.stderr.strip()}"
     return True, f"Installed and started {label} -> {plist_path}"
