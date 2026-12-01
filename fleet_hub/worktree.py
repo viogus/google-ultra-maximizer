@@ -16,6 +16,31 @@ from .db import FleetDB
 REGISTRY_ROW_RE = re.compile(
     r"^\|\s*([^|]+?)\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|$"
 )
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-^~]{0,199}$")
+
+
+def _validate_safe_token(value: str, label: str) -> str:
+    cleaned = str(value or "").strip()
+    if not _SAFE_TOKEN_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Unsafe {label}: {value!r}")
+    return cleaned
+
+
+def _validate_safe_ref(ref: str, label: str) -> str:
+    cleaned = str(ref or "").strip()
+    if not _SAFE_REF_RE.fullmatch(cleaned) or ".." in cleaned or cleaned.startswith("-"):
+        raise ValueError(f"Unsafe {label}: {ref!r}")
+    return cleaned
+
+
+def _is_inside_root(candidate: Path, root: Path) -> bool:
+    try:
+        resolved_cand = candidate.resolve()
+        resolved_root = root.resolve()
+        return resolved_cand != resolved_root and resolved_cand.is_relative_to(resolved_root)
+    except OSError:
+        return False
 
 
 def _run_git(repo: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -62,16 +87,34 @@ def install_redzone_pre_push_hook(repo_path: Path) -> None:
         return
 
     existing = hook_file.read_text(encoding="utf-8", errors="replace") if hook_file.exists() else "#!/usr/bin/env bash\n"
-    snippet = f"""
-{marker}
-# Block bot/* branches from pushing automatically (prevents triggering remote CI or prod deploys).
+    first_line = (existing.splitlines() or [""])[0].strip()
+    if hook_file.exists() and first_line.startswith("#!") and not any(sh in first_line for sh in ("bash", "/sh", "zsh")):
+        # Do not corrupt non-shell pre-push hooks (e.g. Python/Node hooks).
+        return
+
+    snippet = f"""{marker}
+# Block bot/* branches/refs from pushing automatically (prevents triggering remote CI or prod deploys).
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 if [[ "$CURRENT_BRANCH" == bot/* ]] && [[ "${{FLEET_ALLOW_PUSH:-0}}" != "1" ]]; then
   echo "❌ [Red-Zone Guard] 禁止 Bot 分支 ($CURRENT_BRANCH) 自动推送或触发云端 CI。请通过审批台确认后由主人手动推送。" >&2
   exit 1
 fi
+if [[ "${{FLEET_ALLOW_PUSH:-0}}" != "1" ]] && [[ ! -t 0 ]]; then
+  _FLEET_PUSH_LINES="$(cat)"
+  while IFS=' ' read -r _local_ref _local_sha _remote_ref _remote_sha; do
+    if [[ "$_local_ref" == refs/heads/bot/* ]] || [[ "$_remote_ref" == refs/heads/bot/* ]]; then
+      echo "❌ [Red-Zone Guard] 禁止推送 Bot 引用 ($_local_ref -> $_remote_ref)。请通过审批台确认后由主人手动推送。" >&2
+      exit 1
+    fi
+  done <<< "$_FLEET_PUSH_LINES"
+fi
 """
-    hook_file.write_text(existing.rstrip() + "\n" + snippet, encoding="utf-8")
+    if hook_file.exists() and first_line.startswith("#!"):
+        rest = "\n".join(existing.splitlines()[1:]).lstrip("\n")
+        new_hook = f"{first_line}\n{snippet}\n{rest}\n"
+    else:
+        new_hook = f"#!/usr/bin/env bash\n{snippet}\n"
+    hook_file.write_text(new_hook, encoding="utf-8")
     os.chmod(hook_file, 0o755)
 
 
@@ -83,11 +126,17 @@ def create_isolated_worktree(
     base_ref: str = "HEAD",
 ) -> tuple[Path, str, str]:
     """Create `<worktrees_root>/<project>-<slug>` on branch `bot/<slug>` and link `.ai`."""
-    WORKTREES_ROOT.mkdir(parents=True, exist_ok=True)
-    wt_path = WORKTREES_ROOT / f"{project}-{slug}"
-    branch = f"bot/{slug}"
+    safe_project = _validate_safe_token(project, "project")
+    safe_slug = _validate_safe_token(slug, "slug")
+    safe_base = _validate_safe_ref(base_ref, "base_ref")
 
-    base_proc = _run_git(repo_path, ["rev-parse", base_ref])
+    WORKTREES_ROOT.mkdir(parents=True, exist_ok=True)
+    wt_path = WORKTREES_ROOT / f"{safe_project}-{safe_slug}"
+    if not _is_inside_root(wt_path, WORKTREES_ROOT):
+        raise ValueError(f"Worktree path escapes WORKTREES_ROOT: {wt_path}")
+    branch = f"bot/{safe_slug}"
+
+    base_proc = _run_git(repo_path, ["rev-parse", "--verify", f"{safe_base}^{{commit}}"])
     if base_proc.returncode != 0:
         raise RuntimeError(f"git rev-parse failed for {repo_path}: {base_proc.stderr.strip()}")
     base_sha = base_proc.stdout.strip()
@@ -99,8 +148,8 @@ def create_isolated_worktree(
 
     # Mirror .ai symlink inside the worktree
     wt_ai = wt_path / ".ai"
-    cloud_ai = ai_hub / project
-    if cloud_ai.exists() and not wt_ai.exists():
+    cloud_ai = ai_hub / safe_project
+    if _is_inside_root(cloud_ai, ai_hub) and cloud_ai.exists() and not wt_ai.exists():
         os.symlink(cloud_ai, wt_ai)
 
     install_redzone_pre_push_hook(repo_path)
@@ -154,7 +203,12 @@ def approve_task(db: FleetDB, ai_hub: Path, task_id: str) -> tuple[bool, str]:
 
     repo_path = Path(task["project_repo_path"])
     wt_path = Path(task["worktree_path"]) if task["worktree_path"] else None
-    branch = task["branch_name"]
+    branch = str(task["branch_name"] or "").strip()
+
+    try:
+        branch = _validate_safe_ref(branch, "branch_name")
+    except ValueError as exc:
+        return False, f"非法分支名，拒绝合入: {exc}"
 
     if not repo_path.exists():
         return False, f"主仓库不存在: {repo_path}"
@@ -188,18 +242,19 @@ def approve_task(db: FleetDB, ai_hub: Path, task_id: str) -> tuple[bool, str]:
         return False, f"自动合入失败（已回滚）：{merge_proc.stderr.strip() or merge_proc.stdout.strip()}"
 
     new_head = _run_git(repo_path, ["rev-parse", "HEAD"]).stdout.strip()
-    if wt_path and wt_path.exists():
+    if wt_path and wt_path.exists() and _is_inside_root(wt_path, WORKTREES_ROOT):
         wt_ai = wt_path / ".ai"
         if wt_ai.is_symlink():
             wt_ai.unlink(missing_ok=True)
         rm_proc = _run_git(repo_path, ["worktree", "remove", "--force", str(wt_path)], timeout=60)
-        if rm_proc.returncode != 0 and wt_path.exists():
+        if rm_proc.returncode != 0 and wt_path.exists() and _is_inside_root(wt_path, WORKTREES_ROOT):
             shutil.rmtree(wt_path, ignore_errors=True)
             _run_git(repo_path, ["worktree", "prune"])
 
     project = task["project"]
     ai_dir = ai_hub / project
-    _archive_inbox_and_update_status(ai_dir, ai_hub, project, task)
+    if _is_inside_root(ai_dir, ai_hub):
+        _archive_inbox_and_update_status(ai_dir, ai_hub, project, task)
 
     db.update_task_fields(task_id, status="MERGED", head_sha=new_head)
     db.add_event(task_id, "MERGED", f"Merged {branch} -> main @ {new_head[:8]}")

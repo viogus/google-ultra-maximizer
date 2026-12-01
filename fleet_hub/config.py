@@ -3,9 +3,31 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def write_private_text(path: Path, content: str) -> None:
+    """Atomically write a 0600 file without a world-readable creation window."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _discover_hub_root() -> Path:
@@ -23,16 +45,11 @@ def _discover_workspace_root(hub_root: Path) -> Path:
 
 
 def _discover_cmd_wrapper() -> Path | None:
+    """Only enable an external command wrapper when explicitly opted in via FLEET_CMD_WRAPPER."""
     env_wrap = os.environ.get("FLEET_CMD_WRAPPER", "").strip()
     if env_wrap:
         p = Path(env_wrap).expanduser()
-        return p if p.exists() else None
-    found = shutil.which("dev-external")
-    if found:
-        return Path(found)
-    local_candidate = Path.home() / ".local" / "bin" / "dev-external"
-    if local_candidate.exists() and os.access(local_candidate, os.X_OK):
-        return local_candidate
+        return p if p.exists() and os.access(p, os.X_OK) else None
     return None
 
 
@@ -225,7 +242,16 @@ def save_settings_patch(updates: dict[str, str], secrets_path: Path = SECRETS_EN
         if secrets_path.exists()
         else []
     )
-    remaining = {k: str(v).strip() for k, v in updates.items()}
+    remaining: dict[str, str] = {}
+    for k, v in updates.items():
+        k_clean = str(k).strip()
+        if not _ENV_KEY_RE.fullmatch(k_clean):
+            raise ValueError(f"Invalid env key: {k!r}")
+        v_clean = str(v).strip()
+        if any(ch in v_clean for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Control characters are not allowed in setting {k_clean}")
+        remaining[k_clean] = v_clean
+
     new_lines: list[str] = []
 
     for line in existing_lines:
@@ -247,11 +273,7 @@ def save_settings_patch(updates: dict[str, str], secrets_path: Path = SECRETS_EN
         if val:
             new_lines.append(f"{k_clean}={val}")
 
-    tmp = secrets_path.with_suffix(".tmp")
-    tmp.write_text("\n".join(new_lines).rstrip() + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(secrets_path)
-    os.chmod(secrets_path, 0o600)
+    write_private_text(secrets_path, "\n".join(new_lines).rstrip() + "\n")
     return secrets_path
 
 

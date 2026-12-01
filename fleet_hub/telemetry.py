@@ -595,7 +595,7 @@ def _probe_flow_genie(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
             badge = f"🟡 会话快照 ({fetched_short})"
             badge_en = f"🟡 Snapshot ({fetched_short})"
             badge_tone = "stale"
-        denom = secrets.flow_monthly_credits if credits > 10500.0 else min(secrets.flow_monthly_credits, 10000.0)
+        denom = max(float(secrets.flow_monthly_credits), 1.0)
         return {
             "pool": "flow_credits",
             "title": "Google Flow + Project Genie",

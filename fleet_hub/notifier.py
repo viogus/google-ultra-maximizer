@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import urllib.error
@@ -13,34 +14,47 @@ from typing import Any
 from .config import RuntimeSecrets, resolve_tool_bin, wrap_cmd
 from .db import FleetDB
 
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
-def _proxy_env(secrets: RuntimeSecrets) -> dict[str, str]:
-    env = dict(os.environ)
-    proxy = secrets.fleet_proxy
-    if not proxy and secrets.fleet_auto_proxy_port > 0 and not env.get("HTTPS_PROXY"):
+
+def _resolved_proxy(secrets: RuntimeSecrets) -> str:
+    proxy = secrets.fleet_proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    if not proxy and secrets.fleet_auto_proxy_port > 0:
         try:
             with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.3):
                 proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
         except OSError:
             proxy = ""
+    return proxy
+
+
+def _proxy_env(secrets: RuntimeSecrets) -> dict[str, str]:
+    env = dict(os.environ)
+    proxy = _resolved_proxy(secrets)
     if proxy:
         env.setdefault("HTTP_PROXY", proxy)
         env.setdefault("HTTPS_PROXY", proxy)
         env.setdefault("http_proxy", proxy)
         env.setdefault("https_proxy", proxy)
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env
+
+
+def _safe_notify_urls(urls: list[str]) -> list[str]:
+    """Filter out option-like arguments or malformed URLs before invoking apprise CLI."""
+    return [u for u in urls if u and not u.startswith("-") and _URL_SCHEME_RE.match(u)]
 
 
 def send_notification(secrets: RuntimeSecrets, title: str, body: str) -> tuple[bool, str]:
     """Dispatch notification via `apprise` CLI across all configured channels (Telegram/Bark/Slack/...)."""
-    urls = secrets.all_notify_urls()
+    urls = _safe_notify_urls(secrets.all_notify_urls())
     if not urls:
-        return False, "未配置通知通道（请填写 ~/.config/fleet-hub/secrets.env 中的 FLEET_NOTIFY_URLS 或 TELEGRAM_*）"
+        return False, "未配置合法通知通道（请填写 secrets.env 中的 FLEET_NOTIFY_URLS 或 TELEGRAM_*）"
 
     apprise_bin = resolve_tool_bin("apprise")
     if apprise_bin is not None:
-        cmd = wrap_cmd([str(apprise_bin), "-t", title, "-b", body, *urls])
+        cmd = wrap_cmd([str(apprise_bin), "-t", title, "-b", body, "--", *urls])
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=_proxy_env(secrets))
             if proc.returncode == 0:
@@ -55,11 +69,17 @@ def send_notification(secrets: RuntimeSecrets, title: str, body: str) -> tuple[b
         url = f"https://api.telegram.org/bot{secrets.telegram_bot_token}/sendMessage"
         data = json.dumps({"chat_id": secrets.telegram_chat_id, "text": f"{title}\n\n{body}"}).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        proxy = _resolved_proxy(secrets)
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            if proxy
+            else urllib.request.build_opener()
+        )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with opener.open(req, timeout=15) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
             return bool(res.get("ok")), "Telegram 推送成功" if res.get("ok") else str(res)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             return False, f"Telegram 推送失败: {exc}"
 
     return False, "未找到 apprise CLI，请安装 `uv tool install apprise`"

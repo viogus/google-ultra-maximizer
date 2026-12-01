@@ -18,13 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .bridges import GITHUB_REPO
+from .bridges import resolve_github_repo
 from .config import HUB_ROOT, RuntimeSecrets, wrap_cmd
 from .db import FleetDB, now_iso
 from .service_manager import SYSTEMD_UNIT_NAME, _detect_macos_plist, manage_service
 
 UPDATE_TTL_SEC = 6 * 3600
 _SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _safe_github_url(url: str, fallback: str) -> str:
+    cleaned = str(url or "").strip()
+    if cleaned.startswith("https://github.com/"):
+        return cleaned
+    return fallback
 
 
 def parse_semver(version_str: str) -> tuple[int, ...]:
@@ -165,9 +173,13 @@ def check_for_updates(
     *,
     force: bool = False,
     repo_root: Path = HUB_ROOT,
-    repository: str = GITHUB_REPO,
+    repository: str | None = None,
 ) -> dict[str, Any]:
     """Check GitHub latest Release and main branch commit against local HEAD without false positives."""
+    repo_slug = (repository or resolve_github_repo(repo_root)).strip()
+    if not _REPO_SLUG_RE.fullmatch(repo_slug) or ".." in repo_slug:
+        return {"ok": False, "stale": False, "error": "invalid_repository", "update_available": False}
+    repo_base_url = f"https://github.com/{repo_slug}"
     local = get_local_repo_info(repo_root)
     can_auto, block_zh, block_en = _auto_update_gate(local)
 
@@ -187,6 +199,7 @@ def check_for_updates(
         and (time.time() - float(cached.get("checked_ts") or 0.0)) < UPDATE_TTL_SEC
         and cached.get("local_sha") == local["sha"]
         and cached.get("local_version") == local["version"]
+        and cached.get("repository") == repo_slug
     ):
         refreshed = dict(cached)
         refreshed.update(
@@ -200,11 +213,11 @@ def check_for_updates(
         )
         return refreshed
 
-    rel_status, rel_data = _github_get_json(f"https://api.github.com/repos/{repository}/releases/latest", secrets)
-    com_status, com_data = _github_get_json(f"https://api.github.com/repos/{repository}/branches/main", secrets)
+    rel_status, rel_data = _github_get_json(f"https://api.github.com/repos/{repo_slug}/releases/latest", secrets)
+    com_status, com_data = _github_get_json(f"https://api.github.com/repos/{repo_slug}/branches/main", secrets)
 
     if rel_status == 0 and com_status == 0:
-        if cached is not None:
+        if cached is not None and cached.get("repository") == repo_slug:
             stale_copy = dict(cached)
             stale_copy.update(
                 {
@@ -222,6 +235,7 @@ def check_for_updates(
             "ok": False,
             "stale": False,
             "error": "network_unreachable",
+            "repository": repo_slug,
             "update_available": False,
             "channel": "offline",
             "local_version": local["version"],
@@ -243,7 +257,7 @@ def check_for_updates(
         release_tag = str(rel_data.get("tag_name") or "").strip()
         release_name = str(rel_data.get("name") or release_tag).strip()
         release_summary = _first_summary_line(str(rel_data.get("body") or ""))
-        release_url = str(rel_data.get("html_url") or "").strip()
+        release_url = _safe_github_url(str(rel_data.get("html_url") or ""), "")
 
     remote_sha = ""
     commit_message = ""
@@ -257,7 +271,7 @@ def check_for_updates(
         remote_sha = str(branch_commit.get("sha") or "").strip()
         commit_obj = branch_commit.get("commit") if isinstance(branch_commit.get("commit"), dict) else {}
         commit_message = _first_summary_line(str(commit_obj.get("message") or ""))
-        commit_url = str(branch_commit.get("html_url") or "").strip()
+        commit_url = _safe_github_url(str(branch_commit.get("html_url") or ""), "")
 
     release_newer = bool(release_tag and parse_semver(release_tag) > parse_semver(local["version"]))
 
@@ -273,7 +287,7 @@ def check_for_updates(
 
         if not is_ancestor:
             cmp_status, cmp_data = _github_get_json(
-                f"https://api.github.com/repos/{repository}/compare/{local['sha']}...main",
+                f"https://api.github.com/repos/{repo_slug}/compare/{local['sha']}...main",
                 secrets,
             )
             if cmp_status == 200 and isinstance(cmp_data, dict):
@@ -297,13 +311,15 @@ def check_for_updates(
     if release_newer and release_url:
         compare_url = release_url
     elif local["short_sha"] and remote_sha:
-        compare_url = f"https://github.com/{repository}/compare/{local['short_sha']}...{remote_sha[:7]}"
+        compare_url = f"{repo_base_url}/compare/{local['short_sha']}...{remote_sha[:7]}"
     else:
-        compare_url = commit_url or f"https://github.com/{repository}"
+        compare_url = commit_url or repo_base_url
+    compare_url = _safe_github_url(compare_url, repo_base_url)
 
     result: dict[str, Any] = {
         "ok": True,
         "stale": False,
+        "repository": repo_slug,
         "update_available": update_available,
         "channel": channel,
         "target_ref": target_ref,

@@ -7,7 +7,7 @@ This guide walks any new user from a fresh `git clone` to a fully running **Goog
 ## 1. Prerequisites
 
 - **OS**: macOS 13+ (Apple Silicon / Intel) or Linux (systemd user session).
-- **Python**: `>= 3.11` (standard library only for core!).
+- **Python**: `>= 3.9` (standard library only for core!).
 - **IDE / Agent Runtime**: **Antigravity 2.0** (`Antigravity.app` / `agy` CLI) signed in with your Google AI Ultra (or Pro) account.
 - **Optional (for full wheel stack)**: `git`, `node >= 18` + `npm`, `uv` (or `pip`).
 

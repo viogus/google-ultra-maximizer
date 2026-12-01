@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import socket
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -12,6 +14,10 @@ from typing import Any
 
 from .config import RuntimeSecrets
 from .db import FleetDB
+
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_VALID_POOLS = frozenset({"agy_core", "colab_cu", "flow_credits", "ai_studio_daily"})
+_VALID_ZONES = frozenset({"GREEN", "YELLOW", "RED"})
 
 RED_ZONE_KEYWORDS = (
     "pg_dump",
@@ -69,6 +75,19 @@ def rule_based_triage(project: str, title: str, raw_markdown: str, context_md: s
     }
 
 
+def _build_triage_opener(secrets: RuntimeSecrets) -> urllib.request.OpenerDirector:
+    proxy = secrets.fleet_proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    if not proxy and secrets.fleet_auto_proxy_port > 0:
+        try:
+            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.3):
+                proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
+        except OSError:
+            proxy = ""
+    if proxy:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener()
+
+
 def paid_api_triage(
     project: str,
     title: str,
@@ -77,6 +96,12 @@ def paid_api_triage(
     secrets: RuntimeSecrets,
 ) -> dict[str, Any]:
     """Call Paid Gemini API to classify, assess red-zones, and produce an execution brief."""
+    model = str(secrets.gemini_triage_model or "gemini-2.5-flash").strip()
+    if not _MODEL_NAME_RE.fullmatch(model):
+        fallback = rule_based_triage(project, title, raw_markdown, context_md)
+        fallback["mode"] = "zero_token_rules_invalid_model"
+        return fallback
+
     prompt = (
         "你是个人研发军团的参谋分诊官。请只输出 JSON，字段："
         '{"pool":"agy_core|colab_cu|flow_credits|ai_studio_daily",'
@@ -88,19 +113,25 @@ def paid_api_triage(
         f"--- CONTEXT.md 节选 ---\n{context_md[:2500]}\n\n"
         f"--- INBOX 需求 ---\n{raw_markdown[:3500]}"
     )
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{secrets.gemini_triage_model}:generateContent?key={secrets.gemini_paid_api_key}"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = json.dumps(
         {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
         }
     ).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": secrets.gemini_paid_api_key,
+        },
+        method="POST",
+    )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        opener = _build_triage_opener(secrets)
+        with opener.open(req, timeout=20) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["candidates"][0]["content"]["parts"][0]["text"]
         usage = payload.get("usageMetadata", {})
@@ -109,12 +140,29 @@ def paid_api_triage(
         # Gemini 2.5 Flash standard published blended rate estimate ($0.30/1M in, $2.50/1M out)
         real_usd = (p_tok * 0.30 + o_tok * 2.50) / 1_000_000.0
         parsed = json.loads(text)
-        parsed["mode"] = f"paid_api:{secrets.gemini_triage_model}"
+        if not isinstance(parsed, dict):
+            raise ValueError("non_dict_triage_json")
+        # Normalize fields and enforce deterministic local Red-Zone guardrails regardless of LLM output.
+        pool = str(parsed.get("pool") or "agy_core")
+        if pool not in _VALID_POOLS:
+            pool = "agy_core"
+        zone = str(parsed.get("zone") or "YELLOW").upper()
+        if zone not in _VALID_ZONES:
+            zone = "YELLOW"
+        local_red = detect_red_zone_warnings(f"{title}\n{raw_markdown}")
+        llm_red = parsed.get("red_zone_hits") if isinstance(parsed.get("red_zone_hits"), list) else []
+        merged_red = sorted({*[str(x) for x in llm_red if x], *local_red})
+        if local_red:
+            zone = "RED"
+        parsed["pool"] = pool
+        parsed["zone"] = zone
+        parsed["red_zone_hits"] = merged_red
+        parsed["mode"] = f"paid_api:{model}"
         parsed["estimated_usd"] = real_usd
         parsed["prompt_tokens"] = p_tok
         parsed["output_tokens"] = o_tok
         return parsed
-    except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError):
+    except (urllib.error.URLError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError, TimeoutError, OSError):
         fallback = rule_based_triage(project, title, raw_markdown, context_md)
         fallback["mode"] = "zero_token_rules_fallback"
         return fallback

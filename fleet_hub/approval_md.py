@@ -10,11 +10,58 @@ from .config import RuntimeSecrets
 from .db import FleetDB
 from .worktree import approve_task, request_revision
 
-APPROVE_CHECK_RE = re.compile(r"^-\s+\[[xX]\]\s+APPROVE\s*<!--\s*task_id:\s*([A-Za-z0-9_.-]+)\s*-->", re.MULTILINE)
+APPROVE_CHECK_RE = re.compile(r"^-\s+\[[xX]\]\s+APPROVE\s*<!--\s*task_id:\s*([A-Za-z0-9_.-]+)\s*-->\s*$")
 REVISE_CHECK_RE = re.compile(
-    r"^-\s+\[[xX]\]\s+REVISE:\s*(.*?)\s*<!--\s*task_id:\s*([A-Za-z0-9_.-]+)\s*-->",
-    re.MULTILINE,
+    r"^-\s+\[[xX]\]\s+REVISE:\s*(.*?)\s*<!--\s*task_id:\s*([A-Za-z0-9_.-]+)\s*-->\s*$"
 )
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _clean_inline(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+
+
+def _clean_code_block(text: str) -> str:
+    """Prevent untrusted diff/test output from closing fenced blocks or forging checkboxes."""
+    cleaned = str(text or "").replace("```", "` ` `").replace("~~~", "~ ~ ~")
+    safe_lines: list[str] = []
+    for line in cleaned.splitlines():
+        if APPROVE_CHECK_RE.match(line) or REVISE_CHECK_RE.match(line):
+            safe_lines.append("  " + line)
+        else:
+            safe_lines.append(line)
+    return "\n".join(safe_lines).strip()
+
+
+def _iter_unquoted_approval_lines(markdown_text: str) -> list[str]:
+    """Return non-fenced lines inside the awaiting-approval section (or whole doc if custom)."""
+    lines = markdown_text.splitlines()
+    has_awaiting_heading = any(ln.startswith("## 待你拍板") for ln in lines)
+    in_section = not has_awaiting_heading
+    active_fence: str | None = None
+    out: list[str] = []
+
+    for line in lines:
+        fence_m = _FENCE_RE.match(line)
+        if fence_m:
+            marker = fence_m.group(1)
+            if active_fence is None:
+                active_fence = marker[0]
+            elif marker[0] == active_fence:
+                active_fence = None
+            continue
+        if active_fence is not None:
+            continue
+        if has_awaiting_heading:
+            if line.startswith("## 待你拍板"):
+                in_section = True
+                continue
+            if line.startswith("## "):
+                in_section = False
+                continue
+        if in_section:
+            out.append(line)
+    return out
 
 
 def process_markdown_decisions(db: FleetDB, ai_hub: Path) -> list[str]:
@@ -26,21 +73,25 @@ def process_markdown_decisions(db: FleetDB, ai_hub: Path) -> list[str]:
     text = md_path.read_text(encoding="utf-8", errors="replace")
     actions: list[str] = []
 
-    for m in APPROVE_CHECK_RE.finditer(text):
-        task_id = m.group(1)
-        task = db.get_task(task_id)
-        if task and task["status"] == "AWAITING_APPROVAL":
-            ok, msg = approve_task(db, ai_hub, task_id)
-            actions.append(f"{task_id}: {'APPROVED' if ok else 'ERR'} - {msg}")
+    for line in _iter_unquoted_approval_lines(text):
+        m_app = APPROVE_CHECK_RE.match(line)
+        if m_app:
+            task_id = m_app.group(1)
+            task = db.get_task(task_id)
+            if task and task["status"] == "AWAITING_APPROVAL":
+                ok, msg = approve_task(db, ai_hub, task_id)
+                actions.append(f"{task_id}: {'APPROVED' if ok else 'ERR'} - {msg}")
+            continue
 
-    for m in REVISE_CHECK_RE.finditer(text):
-        note, task_id = m.group(1).strip(), m.group(2)
-        if note == "在此填写修改意见":
-            note = "请按审批备注复查调整"
-        task = db.get_task(task_id)
-        if task and task["status"] == "AWAITING_APPROVAL":
-            ok, msg = request_revision(db, task_id, note)
-            actions.append(f"{task_id}: {'REVISE' if ok else 'ERR'} - {msg}")
+        m_rev = REVISE_CHECK_RE.match(line)
+        if m_rev:
+            note, task_id = m_rev.group(1).strip(), m_rev.group(2)
+            if note == "在此填写修改意见":
+                note = "请按审批备注复查调整"
+            task = db.get_task(task_id)
+            if task and task["status"] == "AWAITING_APPROVAL":
+                ok, msg = request_revision(db, task_id, note)
+                actions.append(f"{task_id}: {'REVISE' if ok else 'ERR'} - {msg}")
 
     return actions
 
@@ -77,21 +128,21 @@ def render_approval_center(db: FleetDB, ai_hub: Path, secrets: RuntimeSecrets) -
         for t in awaiting:
             lines.extend(
                 [
-                    f"### [{t['project']}] {t['title']}",
-                    f"- **工单 ID**: `{t['task_id']}` | **算力池**: `{t['pool']}` | **隔离分支**: `{t['branch_name']}` (`{t['head_sha'][:8]}`)",
-                    f"- **隔离 Worktree**: `{t['worktree_path']}`",
+                    f"### [{_clean_inline(t['project'])}] {_clean_inline(t['title'])}",
+                    f"- **工单 ID**: `{_clean_inline(t['task_id'])}` | **算力池**: `{_clean_inline(t['pool'])}` | **隔离分支**: `{_clean_inline(t['branch_name'])}` (`{_clean_inline(t['head_sha'])[:8]}`)",
+                    f"- **隔离 Worktree**: `{_clean_inline(t['worktree_path'])}`",
                     f"- **改动摘要 (`diff --stat`)**:",
                     "```text",
-                    (t["diff_stat"] or "(无 diff 摘要)").strip(),
+                    _clean_code_block(t["diff_stat"]) or "(无 diff 摘要)",
                     "```",
                     f"- **自动化校验结果**:",
                     "```text",
-                    (t["verify_output"] or "(未附带测试日志)").strip(),
+                    _clean_code_block(t["verify_output"]) or "(未附带测试日志)",
                     "```",
-                    f"- **算力与成本账本**: `{t['cost_summary'] or '0-Token / 本地验证'}`",
+                    f"- **算力与成本账本**: `{_clean_inline(t['cost_summary']) or '0-Token / 本地验证'}`",
                     "",
-                    f"- [ ] APPROVE <!-- task_id: {t['task_id']} -->",
-                    f"- [ ] REVISE: 在此填写修改意见 <!-- task_id: {t['task_id']} -->",
+                    f"- [ ] APPROVE <!-- task_id: {_clean_inline(t['task_id'])} -->",
+                    f"- [ ] REVISE: 在此填写修改意见 <!-- task_id: {_clean_inline(t['task_id'])} -->",
                     "",
                 ]
             )

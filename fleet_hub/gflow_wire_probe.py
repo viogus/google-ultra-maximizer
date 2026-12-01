@@ -62,11 +62,20 @@ def _write_cookie_store(profiles: dict[str, Any]) -> None:
         COOKIE_CACHE_PATH.unlink(missing_ok=True)
         return
     COOKIE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = COOKIE_CACHE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"profiles": profiles}, ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(COOKIE_CACHE_PATH)
-    os.chmod(COOKIE_CACHE_PATH, 0o600)
+    tmp = COOKIE_CACHE_PATH.with_name(f".{COOKIE_CACHE_PATH.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"profiles": profiles}, ensure_ascii=False))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, COOKIE_CACHE_PATH)
+        os.chmod(COOKIE_CACHE_PATH, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _save_cookies(profile_name: str, pairs: list[list[str]]) -> None:
@@ -152,23 +161,23 @@ async def _query_nzlxg(profile_dir: Path, pairs: list[list[str]]) -> CreditsInfo
     flow_wire.reset_state()
     if hasattr(flow_wire, "session_recovered"):
         flow_wire.session_recovered(profile_dir)
-    async with (
-        asyncio.timeout(12.0),
-        httpx.AsyncClient(
+    async def _do_rpc() -> CreditsInfo:
+        async with httpx.AsyncClient(
             follow_redirects=False,
             trust_env=True,  # Honor http_proxy / https_proxy / all_proxy
             timeout=httpx.Timeout(10.0, connect=4.0),
             cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
-        ) as client,
-    ):
-        tokens = await flow_wire.shell_tokens(client, profile_dir, headers)
-        resp = await client.send(flow_wire.build_rpc_request("nzlxg", tokens, headers))
-        if resp.status_code in (401, 403):
-            raise flow_wire.WireReadUnavailable(flow_wire.WireFallbackReason.HTTP_401)
-        frames = [payload for rpcid, payload in parse_frames(resp.text) if rpcid == "nzlxg"]
-        if not frames:
-            raise flow_wire.WireReadUnavailable(flow_wire.WireFallbackReason.UNPARSEABLE)
-        return CreditsInfo.from_nzlxg(frames[0])
+        ) as client:
+            tokens = await flow_wire.shell_tokens(client, profile_dir, headers)
+            resp = await client.send(flow_wire.build_rpc_request("nzlxg", tokens, headers))
+            if resp.status_code in (401, 403):
+                raise flow_wire.WireReadUnavailable(flow_wire.WireFallbackReason.HTTP_401)
+            frames = [payload for rpcid, payload in parse_frames(resp.text) if rpcid == "nzlxg"]
+            if not frames:
+                raise flow_wire.WireReadUnavailable(flow_wire.WireFallbackReason.UNPARSEABLE)
+            return CreditsInfo.from_nzlxg(frames[0])
+
+    return await asyncio.wait_for(_do_rpc(), timeout=12.0)
 
 
 def select_candidate_profiles(explicit_profile: str | None = None, store: Any = None) -> list[Any]:

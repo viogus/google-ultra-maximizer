@@ -403,9 +403,10 @@ def compute_routing_verdict(
         mode = "balanced"
         coding_model = "antigravity/claude-opus-5-5"
         triage_model = "antigravity/claude-sonnet-5-5"
+        c5_disp = c5_5h_val if c5_5h_val is not None else c5_eff_val
         gem_txt = f"{gem_wk_val:.1f}%" if gem_wk_val is not None else (f"{gem_eff_val:.1f}%" if gem_eff_val is not None else None)
-        headline_zh = f"双池均衡（Claude 5h {c5_5h_val:.0f}% · Gemini 周池 {gem_txt}）" if gem_txt is not None else f"5h 滚动池可用 ({c5_5h_val:.0f}%)"
-        headline_en = f"Balanced Pools (Claude 5h {c5_5h_val:.0f}% · Gemini Weekly {gem_txt})" if gem_txt is not None else f"Claude 5h Active ({c5_5h_val:.0f}%)"
+        headline_zh = f"双池均衡（Claude 5h {c5_disp:.0f}% · Gemini 周池 {gem_txt}）" if gem_txt is not None else f"5h 滚动池可用 ({c5_disp:.0f}%)"
+        headline_en = f"Balanced Pools (Claude 5h {c5_disp:.0f}% · Gemini Weekly {gem_txt})" if gem_txt is not None else f"Claude 5h Active ({c5_disp:.0f}%)"
         reason_zh = "日常编码与 Review 优先走 Claude 5.5 5h 池，长上下文架构综合留给 Gemini 4 周池。"
         reason_en = "Use Claude 5.5 5h for coding/reviews; reserve Gemini 4 Weekly for deep long-context synthesis."
     elif gem_eff_val is not None and gem_eff_val < 20.0:

@@ -61,21 +61,21 @@ EOF
   esac
 done
 
-echo "==> Checking prerequisites (Python >= 3.11, git)..."
+echo "==> Checking prerequisites (Python >= 3.9, git)..."
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "Error: python3 is required (>= 3.11)." >&2
+  echo "Error: python3 is required (>= 3.9)." >&2
   exit 1
 fi
 python3 - <<'PY'
 import sys
-if sys.version_info < (3, 11):
-    raise SystemExit(f"Python >= 3.11 required, found {sys.version}")
+if sys.version_info < (3, 9):
+    raise SystemExit(f"Python >= 3.9 required, found {sys.version}")
 print(f"    Python {sys.version.split()[0]} OK")
 PY
 
 command -v git >/dev/null 2>&1 || { echo "Error: git is required." >&2; exit 1; }
 
-echo "==> Linking CLI binaries (`ultra` and `fleet`) into ${BIN_DIR}..."
+echo "==> Linking CLI binaries ('ultra' and 'fleet') into ${BIN_DIR}..."
 mkdir -p "${BIN_DIR}"
 chmod +x "${REPO_ROOT}/bin/fleet"
 ln -sf "${REPO_ROOT}/bin/fleet" "${BIN_DIR}/ultra"
@@ -216,5 +216,5 @@ echo ""
 echo "Done! Next steps:"
 echo "  1. Start foreground cockpit: ultra daemon (then open http://127.0.0.1:7788)"
 echo "  2. Or run in background   : ultra service install"
-echo "  3. Calibrate Cloud credit : Click 'Settings / Calibrate' in the web cockpit ($10 / $40 / $50 / $100)"
+echo '  3. Calibrate Cloud credit : Click '\''Settings / Calibrate'\'' in the web cockpit ($10 / $40 / $50 / $100)'
 echo "  4. Add '${BIN_DIR}' to your shell PATH if not already present."

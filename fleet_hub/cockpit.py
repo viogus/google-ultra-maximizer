@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import re
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,7 +13,7 @@ from typing import Any
 from .approval_md import render_approval_center
 from .bridges import GITHUB_REPO_URL, check_github_starred, run_wakeup_trigger, star_github_repo
 from .cockpit_ui import render_cockpit_page
-from .config import load_secrets, save_settings_patch
+from .config import load_secrets, redact_path, save_settings_patch
 from .db import FleetDB
 from .notifier import send_test_message
 from .telemetry import collect_cockpit_snapshot, invalidate_telemetry_cache, sync_gcp_credits_live
@@ -27,13 +29,57 @@ NUMERIC_SETTINGS = (
 TEXT_SETTINGS = (
     "GEMINI_TRIAGE_MODEL",
     "FLEET_PROXY",
-    "FLEET_NOTIFY_URLS",
 )
 SECRET_SETTINGS = (
+    "FLEET_NOTIFY_URLS",
     "GEMINI_PAID_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
 )
+MAX_BODY_BYTES = 65536
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_NOTIFY_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_HTML_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'"
+)
+
+
+def _redact_state_payload(
+    tasks: list[dict[str, Any]],
+    repos: list[dict[str, str]],
+    events: list[dict[str, Any]],
+    privacy: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, Any]]]:
+    if not privacy:
+        return tasks, repos, events
+    red_tasks = []
+    for t in tasks:
+        item = dict(t)
+        for k in ("worktree_path", "project_repo_path", "source_file"):
+            if item.get(k):
+                item[k] = redact_path(str(item[k]), privacy=True)
+        red_tasks.append(item)
+    red_repos = [
+        {
+            **r,
+            "local_path": redact_path(str(r.get("local_path") or ""), privacy=True),
+            "cloud_path": redact_path(str(r.get("cloud_path") or ""), privacy=True),
+        }
+        for r in repos
+    ]
+    home_str = str(Path.home())
+    red_events = [
+        {**ev, "detail": str(ev.get("detail") or "").replace(home_str, "~")}
+        for ev in events
+    ]
+    return red_tasks, red_repos, red_events
 
 
 class CockpitServer:
@@ -66,11 +112,20 @@ class CockpitServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def _send_security_headers(self, *, is_html: bool = False) -> None:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Cache-Control", "no-store")
+                if is_html:
+                    self.send_header("Content-Security-Policy", _HTML_CSP)
+
             def _send_json(self, code: int, data: dict[str, Any]) -> None:
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -79,6 +134,7 @@ class CockpitServer:
                 self.send_response(code)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self._send_security_headers(is_html=True)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -86,35 +142,76 @@ class CockpitServer:
                 self.send_response(code)
                 self.send_header("Location", location)
                 self.send_header("Content-Length", "0")
+                self._send_security_headers()
                 self.end_headers()
 
+            def _bound_port(self) -> int:
+                return int(cockpit.server.server_address[1])
+
+            def _is_allowed_host(self) -> bool:
+                host = (self.headers.get("Host") or "").strip().lower()
+                if not host:
+                    return True
+                port = self._bound_port()
+                return host in {
+                    "127.0.0.1",
+                    "localhost",
+                    "[::1]",
+                    f"127.0.0.1:{port}",
+                    f"localhost:{port}",
+                    f"[::1]:{port}",
+                }
+
             def _is_same_origin(self) -> bool:
-                origin = self.headers.get("Origin", "")
-                if origin and not (
-                    origin.startswith(f"http://127.0.0.1:{cockpit.port}")
-                    or origin.startswith(f"http://localhost:{cockpit.port}")
-                ):
+                sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_fetch == "cross-site":
                     return False
-                return True
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if not origin:
+                    return True
+                port = self._bound_port()
+                return origin in {
+                    f"http://127.0.0.1:{port}",
+                    f"http://localhost:{port}",
+                    f"http://[::1]:{port}",
+                }
 
             def _read_body(self) -> str:
                 if "chunked" in (self.headers.get("Transfer-Encoding", "")).lower():
                     chunks: list[bytes] = []
+                    total = 0
                     while True:
-                        line = self.rfile.readline().strip()
+                        raw_line = self.rfile.readline(1024)
+                        if not raw_line:
+                            break
+                        line = raw_line.strip()
                         if not line:
                             continue
                         size = int(line.split(b";", 1)[0], 16)
+                        if size < 0:
+                            raise ValueError("negative_chunk_size")
                         if size == 0:
-                            self.rfile.readline()
+                            self.rfile.readline(1024)
                             break
-                        chunks.append(self.rfile.read(size))
-                        self.rfile.readline()
+                        if total + size > MAX_BODY_BYTES:
+                            raise ValueError("payload_too_large")
+                        chunk = self.rfile.read(size)
+                        if len(chunk) < size:
+                            raise ValueError("truncated_chunk")
+                        chunks.append(chunk)
+                        total += size
+                        self.rfile.readline(1024)
                     return b"".join(chunks).decode("utf-8", errors="replace")
-                length = int(self.headers.get("Content-Length", "0") or 0)
-                return self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace")
+                raw_len = (self.headers.get("Content-Length") or "0").strip()
+                length = int(raw_len)
+                if length < 0 or length > MAX_BODY_BYTES:
+                    raise ValueError("invalid_content_length")
+                return self.rfile.read(length).decode("utf-8", errors="replace")
 
             def do_GET(self) -> None:
+                if not self._is_allowed_host():
+                    self._send_json(403, {"ok": False, "error": "forbidden_host"})
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 privacy_q = qs.get("privacy", [""])[0]
@@ -152,19 +249,27 @@ class CockpitServer:
                     return
 
                 if parsed.path == "/api/state":
-                    snap = collect_cockpit_snapshot(cockpit.db, cockpit.ai_hub, privacy=privacy)
+                    runtime = load_secrets()
+                    use_privacy = runtime.fleet_privacy_mode if privacy is None else privacy
+                    snap = collect_cockpit_snapshot(cockpit.db, cockpit.ai_hub, privacy=use_privacy)
+                    tasks, repos, events = _redact_state_payload(
+                        cockpit.db.list_tasks(limit=50),
+                        list(resolve_repo_map(cockpit.ai_hub).values()),
+                        cockpit.db.recent_events(20),
+                        privacy=use_privacy,
+                    )
                     self._send_json(
                         200,
                         {
-                            "tasks": cockpit.db.list_tasks(limit=50),
+                            "tasks": tasks,
                             "pools": snap["pools"],
                             "advisor": snap["advisor"],
                             "routing": snap.get("routing"),
                             "bridges": snap["bridges"],
                             "lens": snap["lens"],
                             "capabilities": snap.get("capabilities"),
-                            "repos": list(resolve_repo_map(cockpit.ai_hub).values()),
-                            "events": cockpit.db.recent_events(20),
+                            "repos": repos,
+                            "events": events,
                         },
                     )
                     return
@@ -196,6 +301,10 @@ class CockpitServer:
                 ctype = self.headers.get("Content-Type", "")
                 is_json = "application/json" in ctype
 
+                if not self._is_allowed_host():
+                    self._send_json(403, {"ok": False, "error": "forbidden_host"})
+                    return
+
                 if not self._is_same_origin():
                     if is_json:
                         self._send_json(403, {"ok": False, "error": "forbidden_origin"})
@@ -203,13 +312,22 @@ class CockpitServer:
                         self._redirect("/?ok=0&msg=" + urllib.parse.quote("非法请求来源"))
                     return
 
-                raw_body = self._read_body()
+                try:
+                    raw_body = self._read_body()
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_body"})
+                    return
+
                 if is_json:
                     try:
-                        form = json.loads(raw_body)
+                        parsed_json = json.loads(raw_body)
                     except json.JSONDecodeError:
                         self._send_json(400, {"ok": False, "error": "invalid_json"})
                         return
+                    if not isinstance(parsed_json, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid_json"})
+                        return
+                    form = parsed_json
                 else:
                     parsed_qs = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
                     form = {k: v[0] for k, v in parsed_qs.items()}
@@ -233,7 +351,8 @@ class CockpitServer:
                     return "/?" + urllib.parse.urlencode(params)
 
                 expected_csrf = cockpit.db.get_or_create_csrf_token()
-                if form.get("csrf") != expected_csrf:
+                supplied_csrf = form.get("csrf")
+                if not isinstance(supplied_csrf, str) or not hmac.compare_digest(supplied_csrf, expected_csrf):
                     if is_json:
                         self._send_json(403, {"ok": False, "error": "invalid_csrf"})
                     else:
@@ -364,11 +483,24 @@ class CockpitServer:
 
         for key in TEXT_SETTINGS:
             if key in form:
-                patch[key] = str(form.get(key) or "").strip()
+                raw_text = str(form.get(key) or "").strip()
+                if any(ch in raw_text for ch in ("\r", "\n", "\x00")):
+                    return False, f"{key} 不允许包含换行或控制字符"
+                if key == "GEMINI_TRIAGE_MODEL" and raw_text and not _MODEL_NAME_RE.fullmatch(raw_text):
+                    return False, "GEMINI_TRIAGE_MODEL 格式非法"
+                if key == "FLEET_PROXY" and raw_text and not raw_text.startswith(("http://", "https://", "socks5://")):
+                    return False, "FLEET_PROXY 必须以 http://、https:// 或 socks5:// 开头"
+                patch[key] = raw_text
 
         for key in SECRET_SETTINGS:
             raw_secret = str(form.get(key) or "").strip()
             if raw_secret:
+                if any(ch in raw_secret for ch in ("\r", "\n", "\x00")):
+                    return False, f"{key} 不允许包含换行或控制字符"
+                if key == "FLEET_NOTIFY_URLS":
+                    tokens = [tok.strip() for tok in raw_secret.replace(";", ",").split(",") if tok.strip()]
+                    if not tokens or any(tok.startswith("-") or not _NOTIFY_SCHEME_RE.match(tok) for tok in tokens):
+                        return False, "FLEET_NOTIFY_URLS 必须是合法的通知 URL（例如 tgram://... 或 bark://...）"
                 patch[key] = raw_secret
 
         save_settings_patch(patch)

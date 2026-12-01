@@ -21,6 +21,33 @@ DEFAULT_POOLS: tuple[tuple[str, float, str], ...] = (
     ("flow_credits", 25000.0, "pts/mo"),
 )
 
+VALID_TASK_COLUMNS: frozenset[str] = frozenset(
+    {
+        "task_id",
+        "project",
+        "project_repo_path",
+        "title",
+        "source_file",
+        "content_sha256",
+        "raw_markdown",
+        "pool",
+        "zone",
+        "status",
+        "worktree_path",
+        "branch_name",
+        "base_sha",
+        "head_sha",
+        "diff_stat",
+        "verify_output",
+        "cost_summary",
+        "triage_json",
+        "revision_note",
+        "tg_message_id",
+        "created_at",
+        "updated_at",
+    }
+)
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -43,7 +70,7 @@ class FleetDB:
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             with conn:
                 yield conn
@@ -52,6 +79,7 @@ class FleetDB:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -148,8 +176,15 @@ class FleetDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _validate_task_columns(cols: list[str]) -> None:
+        invalid = [c for c in cols if c not in VALID_TASK_COLUMNS]
+        if invalid:
+            raise ValueError(f"Unknown task column(s): {invalid}")
+
     def upsert_task(self, data: dict[str, Any]) -> None:
         ts = now_iso()
+        self._validate_task_columns(list(data.keys()))
         with self._connect() as conn:
             existing = conn.execute("SELECT task_id FROM tasks WHERE task_id = ?", (data["task_id"],)).fetchone()
             if existing:
@@ -162,6 +197,7 @@ class FleetDB:
                 payload.setdefault("created_at", ts)
                 payload.setdefault("updated_at", ts)
                 cols = list(payload.keys())
+                self._validate_task_columns(cols)
                 placeholders = ", ".join("?" for _ in cols)
                 conn.execute(
                     f"INSERT INTO tasks ({', '.join(cols)}) VALUES ({placeholders})",
@@ -172,6 +208,7 @@ class FleetDB:
         if not fields:
             return
         fields["updated_at"] = now_iso()
+        self._validate_task_columns(list(fields.keys()))
         assigns = ", ".join(f"{k} = ?" for k in fields.keys())
         vals = list(fields.values()) + [task_id]
         with self._connect() as conn:
@@ -261,7 +298,7 @@ class FleetDB:
                 min_iso = str(ev_row["min_ts"] or "") if ev_row else ""
                 if min_iso:
                     try:
-                        parsed_ts = int(datetime.fromisoformat(min_iso).timestamp())
+                        parsed_ts = int(datetime.fromisoformat(min_iso.replace("Z", "+00:00")).timestamp())
                         if 0 < parsed_ts < now_ts:
                             first_ts = parsed_ts
                     except ValueError:

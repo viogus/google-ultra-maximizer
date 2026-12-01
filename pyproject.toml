@@ -8,7 +8,7 @@ version = "3.0.0"
 description = "Zero-reinvented-wheels control plane and live 7-pool telemetry cockpit to maximize 100% of a Google AI Ultra subscription."
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.11"
+requires-python = ">=3.9"
 dependencies = []
 
 [project.urls]

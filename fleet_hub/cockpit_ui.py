@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 from typing import Any
 
 from . import __version__
+from .bridges import GITHUB_REPO_URL
 from .config import RuntimeSecrets, redact_path
 
-GITHUB_REPO_URL = "https://github.com/IMYin/google-ultra-maximizer"
+_JS_PLACEHOLDER_RE = re.compile(
+    r"__(?:LOCAL_PAID_USD|COPIED_LABEL|COPY_LABEL|COPY_ERR_LABEL|CSRF_TOKEN|GITHUB_REPO_URL|APP_VERSION|STAR_I18N|UPDATE_I18N|PAGE_LANG|AUTO_STAR_PROBE)__"
+)
+
+
+def _js_json(val: Any) -> str:
+    """Serialize JSON safely for inline <script> blocks (neutralize </script> and line separators)."""
+    return (
+        json.dumps(val, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 _LEADING_EMOJI_RE = re.compile(r"^[\s🟢🟡🟠🔵⚪⚡🔄📋⚙️✅🤖📱🔥📊🧩🗂️🔗🕶️🔓🌐✏️🔑⚖️⭐☆★🎉✨]+")
 
@@ -1113,6 +1127,7 @@ const APP_VERSION = __APP_VERSION__;
 const STAR_I18N = __STAR_I18N__;
 const UPDATE_I18N = __UPDATE_I18N__;
 const PAGE_LANG = __PAGE_LANG__;
+const AUTO_STAR_PROBE = __AUTO_STAR_PROBE__;
 
 function _sysScheme() {
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -1778,6 +1793,8 @@ function waitForVisibleAttention() {
     return;
   }
 
+  if (!AUTO_STAR_PROBE) return;
+
   fetch('/api/github-star')
     .then((r) => (r.ok ? r.json() : null))
     .then(async (info) => {
@@ -1842,7 +1859,8 @@ function showUpdatePrompt(info) {
     }
   }
   if (diffLink) {
-    diffLink.href = info.compare_url || GITHUB_REPO_URL;
+    const rawUrl = String(info.compare_url || '');
+    diffLink.href = rawUrl.startsWith('https://github.com/') ? rawUrl : GITHUB_REPO_URL;
   }
   if (btn) {
     btn.style.display = info.can_auto_update ? 'inline-flex' : 'none';
@@ -2359,45 +2377,44 @@ def render_cockpit_page(
         else ""
     )
 
-    star_i18n_json = json.dumps(
-        {
-            "promptTitle": t["star_prompt_title"],
-            "promptDesc": t["star_prompt_desc"],
-            "cta": t["star_cta"],
-            "starring": t["star_starring"],
-            "openGh": t["star_open_gh"],
-            "dismiss": t["star_dismiss"],
-            "thanksTitle": t["star_thanks_title"],
-            "thanksDesc": t["star_thanks_desc"],
-            "starIcon": ICONS["star"],
-            "sparkleIcon": ICONS["sparkle"],
-        },
-        ensure_ascii=False,
-    )
-    update_i18n_json = json.dumps(
-        {
-            "checking": t["upd_checking"],
-            "now": t["upd_now"],
-            "updating": t["upd_updating"],
-            "restarting": t["upd_restarting"],
-            "latest": t["upd_latest"],
-            "offline": t["upd_offline"],
-            "behind": t["upd_behind"],
-        },
-        ensure_ascii=False,
-    )
-    js_block = (
-        _JS_TEMPLATE.replace("__LOCAL_PAID_USD__", f"{paid_local_used:.6f}")
-        .replace("__COPIED_LABEL__", json.dumps(t["copied"], ensure_ascii=False))
-        .replace("__COPY_LABEL__", json.dumps(t["copy_cmd"], ensure_ascii=False))
-        .replace("__COPY_ERR_LABEL__", json.dumps(t["copy_err"], ensure_ascii=False))
-        .replace("__CSRF_TOKEN__", json.dumps(csrf_token))
-        .replace("__GITHUB_REPO_URL__", json.dumps(GITHUB_REPO_URL))
-        .replace("__APP_VERSION__", json.dumps(__version__))
-        .replace("__STAR_I18N__", star_i18n_json)
-        .replace("__UPDATE_I18N__", update_i18n_json)
-        .replace("__PAGE_LANG__", json.dumps(use_lang))
-    )
+    auto_star_probe = os.environ.get("FLEET_ENABLE_STAR_PROMPT", "").strip().lower() in ("1", "true", "yes", "on")
+    js_subs = {
+        "__LOCAL_PAID_USD__": f"{paid_local_used:.6f}",
+        "__COPIED_LABEL__": _js_json(t["copied"]),
+        "__COPY_LABEL__": _js_json(t["copy_cmd"]),
+        "__COPY_ERR_LABEL__": _js_json(t["copy_err"]),
+        "__CSRF_TOKEN__": _js_json(csrf_token),
+        "__GITHUB_REPO_URL__": _js_json(GITHUB_REPO_URL),
+        "__APP_VERSION__": _js_json(__version__),
+        "__STAR_I18N__": _js_json(
+            {
+                "promptTitle": t["star_prompt_title"],
+                "promptDesc": t["star_prompt_desc"],
+                "cta": t["star_cta"],
+                "starring": t["star_starring"],
+                "openGh": t["star_open_gh"],
+                "dismiss": t["star_dismiss"],
+                "thanksTitle": t["star_thanks_title"],
+                "thanksDesc": t["star_thanks_desc"],
+                "starIcon": ICONS["star"],
+                "sparkleIcon": ICONS["sparkle"],
+            }
+        ),
+        "__UPDATE_I18N__": _js_json(
+            {
+                "checking": t["upd_checking"],
+                "now": t["upd_now"],
+                "updating": t["upd_updating"],
+                "restarting": t["upd_restarting"],
+                "latest": t["upd_latest"],
+                "offline": t["upd_offline"],
+                "behind": t["upd_behind"],
+            }
+        ),
+        "__PAGE_LANG__": _js_json(use_lang),
+        "__AUTO_STAR_PROBE__": "true" if auto_star_probe else "false",
+    }
+    js_block = _JS_PLACEHOLDER_RE.sub(lambda m: js_subs[m.group(0)], _JS_TEMPLATE)
 
     privacy_icon = ICONS["eye_off"] if privacy else ICONS["eye"]
     privacy_label = t["btn_privacy_off"] if privacy else t["btn_privacy_on"]
@@ -2599,7 +2616,7 @@ def render_cockpit_page(
       <div class="field full">
         <label>{html.escape(t['lbl_notify'])}</label>
         <div class="notify-row">
-          <input type="text" name="FLEET_NOTIFY_URLS" value="{html.escape(runtime.fleet_notify_urls)}" placeholder="tgram://BOT_TOKEN/CHAT_ID" style="flex:1;" />
+          <input type="password" name="FLEET_NOTIFY_URLS" value="" placeholder="{html.escape(secret_placeholder if runtime.fleet_notify_urls else 'tgram://BOT_TOKEN/CHAT_ID')}" autocomplete="off" style="flex:1;" />
           {test_alert_btn}
         </div>
       </div>

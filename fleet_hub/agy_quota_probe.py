@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,18 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return -1.0
+
+
+def _is_loopback_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+
+
 def discover_daemon_endpoints() -> list[tuple[str, str, str]]:
     """Discover live local Antigravity Language Server endpoints (url, csrf, version)."""
     endpoints: list[tuple[str, str, str]] = []
@@ -42,7 +55,7 @@ def discover_daemon_endpoints() -> list[tuple[str, str, str]]:
     for ddir in daemon_dirs:
         if not ddir.is_dir():
             continue
-        for fp in sorted(ddir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        for fp in sorted(ddir.glob("hub_*.json"), key=_safe_mtime, reverse=True):
             try:
                 meta = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
             except (OSError, json.JSONDecodeError):
@@ -57,9 +70,9 @@ def discover_daemon_endpoints() -> list[tuple[str, str, str]]:
     env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     env_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if env_addr and env_csrf:
-        url = env_addr if env_addr.startswith("http") else f"http://{env_addr}"
+        url = env_addr if env_addr.startswith(("http://", "https://")) else f"http://{env_addr}"
         ver = os.environ.get("ANTIGRAVITY_LS_VERSION", "").strip()
-        if all(existing[0] != url for existing in endpoints):
+        if _is_loopback_url(url) and all(existing[0] != url for existing in endpoints):
             endpoints.append((url, env_csrf, ver))
 
     return endpoints

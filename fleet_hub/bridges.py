@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -14,14 +15,40 @@ from pathlib import Path
 from typing import Any
 
 from .agy_quota_probe import discover_daemon_endpoints
-from .config import RuntimeSecrets, resolve_tool_bin, wrap_cmd
+from .config import HUB_ROOT, RuntimeSecrets, resolve_tool_bin, wrap_cmd
 
 _BRIDGE_LOCK = threading.Lock()
 _BRIDGE_TS = 0.0
 _BRIDGE_DATA: list[dict[str, Any]] | None = None
 BRIDGE_TTL_SEC = 120.0
 
-GITHUB_REPO = "IMYin/google-ultra-maximizer"
+DEFAULT_GITHUB_REPO = "viogus/google-ultra-maximizer"
+_GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GH_REMOTE_RE = re.compile(r"(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def resolve_github_repo(repo_root: Path = HUB_ROOT) -> str:
+    """Resolve the active GitHub repository slug from env or git origin remote."""
+    env_repo = os.environ.get("FLEET_GITHUB_REPO", "").strip()
+    if env_repo and _GH_SLUG_RE.fullmatch(env_repo) and ".." not in env_repo:
+        return env_repo
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0:
+            m = _GH_REMOTE_RE.search((proc.stdout or "").strip())
+            if m and ".." not in m.group(1):
+                return m.group(1)
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return DEFAULT_GITHUB_REPO
+
+
+GITHUB_REPO = resolve_github_repo()
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 _STAR_LOCK = threading.Lock()
 _STAR_TS = 0.0

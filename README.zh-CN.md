@@ -60,7 +60,7 @@ flowchart LR
 git clone https://github.com/IMYin/google-ultra-maximizer.git
 cd google-ultra-maximizer
 
-# 方式 A：只装核心控制面与本地驾驶舱（零外部依赖，仅需 Python >= 3.11）
+# 方式 A：只装核心控制面与本地驾驶舱（零外部依赖，仅需 Python >= 3.9）
 ./scripts/bootstrap.sh --minimal
 
 # 方式 B：完整装机（自动装配 agy-lens + agent-desktop + antigravity-usage + apprise + Matt Pocock & Antigravity 技能）

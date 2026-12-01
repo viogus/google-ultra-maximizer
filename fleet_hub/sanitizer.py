@@ -15,6 +15,9 @@ from pathlib import Path
 SECTION_RE = re.compile(r"^##\s+\[(\d{4}-\d{2}-\d{2})\]\s+(.+?)\s*$", re.MULTILINE)
 ATTACHMENT_RE = re.compile(r"(?:\.ai/specs/|specs/)([A-Za-z0-9_.\-/]+\.(?:zip|json|jpg|jpeg|png|webp|md))")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+GDOC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
+MAX_ZIP_ENTRIES = 10000
+MAX_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -43,22 +46,27 @@ def sanitize_gdoc_pointers(ai_hub: Path) -> list[str]:
             continue
         try:
             payload = json.loads(gdoc_path.read_text(encoding="utf-8", errors="replace"))
-            doc_id = payload.get("doc_id", "")
-        except json.JSONDecodeError:
-            doc_id = ""
-        if not doc_id:
+            raw_doc_id = payload.get("doc_id", "") if isinstance(payload, dict) else ""
+        except (OSError, json.JSONDecodeError):
+            raw_doc_id = ""
+        if not isinstance(raw_doc_id, str) or not GDOC_ID_RE.fullmatch(raw_doc_id.strip()):
             continue
+        doc_id = raw_doc_id.strip()
 
         if not gdrive_bin:
             messages.append(f"gdoc_pending:{gdoc_path.name} (gdrive CLI unavailable)")
             continue
 
-        proc = subprocess.run(
-            [gdrive_bin, "readonly", "export", doc_id, "--mime", "text/markdown", "--out", str(target_md)],
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
+        try:
+            proc = subprocess.run(
+                [gdrive_bin, "readonly", "export", doc_id, "--mime", "text/markdown", "--out", str(target_md)],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+        except (subprocess.SubprocessError, OSError):
+            messages.append(f"gdoc_timeout_or_error:{gdoc_path.name}")
+            continue
         if proc.returncode == 0 and target_md.exists() and target_md.stat().st_size > 0:
             messages.append(f"gdoc_exported:{target_md.name}")
         else:
@@ -111,9 +119,13 @@ def verify_task_assets(project_ai_dir: Path, raw_markdown: str, debounce_sec: in
         return True, "no_external_attachments"
 
     now = time.time()
-    specs_root = project_ai_dir / "specs"
+    specs_root = (project_ai_dir / "specs").resolve()
     for rel in refs:
-        candidate = specs_root / rel
+        if ".." in Path(rel).parts or rel.startswith("/"):
+            return False, f"unsafe_attachment_path:{rel}"
+        candidate = (specs_root / rel).resolve()
+        if not candidate.is_relative_to(specs_root):
+            return False, f"unsafe_attachment_path:{rel}"
         if not candidate.exists():
             return False, f"missing_attachment:{rel}"
         age = now - candidate.stat().st_mtime
@@ -122,6 +134,11 @@ def verify_task_assets(project_ai_dir: Path, raw_markdown: str, debounce_sec: in
         if candidate.suffix.lower() == ".zip":
             try:
                 with zipfile.ZipFile(candidate, "r") as zf:
+                    infos = zf.infolist()
+                    if len(infos) > MAX_ZIP_ENTRIES:
+                        return False, f"zip_too_many_entries:{rel}"
+                    if sum(i.file_size for i in infos) > MAX_ZIP_UNCOMPRESSED_BYTES:
+                        return False, f"zip_uncompressed_too_large:{rel}"
                     bad = zf.testzip()
                     if bad is not None:
                         return False, f"corrupt_zip:{rel}:{bad}"
