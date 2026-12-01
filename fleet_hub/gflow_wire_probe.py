@@ -51,9 +51,12 @@ def _discover_cookie_cache_path() -> Path:
 
 
 def _browser_password_store_args() -> list[str]:
-    if os.environ.get("FLEET_ALLOW_PLAINTEXT_COOKIE_STORE", "").strip().lower() in ("1", "true", "yes"):
-        return ["--password-store=basic"]
-    return []
+    # Upstream gflow-cli (#222) unconditionally seals and reads its profiles with
+    # --password-store=basic; omitting it on macOS switches Playwright to the OS
+    # Keychain, which cannot decrypt gflow-cli-sealed cookies.
+    if os.environ.get("FLEET_DISABLE_GFLOW_BASIC_STORE", "").strip().lower() in ("1", "true", "yes"):
+        return []
+    return ["--password-store=basic"]
 
 
 COOKIE_CACHE_PATH = _discover_cookie_cache_path()
@@ -132,9 +135,13 @@ def _clear_cookies(profile_name: str) -> None:
 
 
 async def _extract_cookies_headless(profile_dir: Path, profile_name: str = "default") -> list[list[str]]:
-    """Extract flow.google.com cookies via strictly headless Chrome using the system keychain by default."""
+    """Extract flow.google.com cookies via strictly headless Chrome matching gflow-cli's cookie store."""
     from playwright.async_api import async_playwright
 
+    try:
+        os.chmod(profile_dir, 0o700)
+    except OSError:
+        pass
     channel = channel_for_profile(profile_dir)
     now_epoch = time.time()
     async with ProfileLease(profile_dir), async_playwright() as pw:

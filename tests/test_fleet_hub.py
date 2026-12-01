@@ -1782,8 +1782,9 @@ class TestFleetHub(unittest.TestCase):
                 primary_sec.write_text("FLEET_PORT=7788\n", encoding="utf-8")
                 self.assertEqual(_discover_secrets_path(), primary_sec)
 
-            # 2. gflow_wire_probe cookie path precedence & opt-in plaintext cookie store
-            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch(
+            # 2. gflow_wire_probe cookie path precedence & gflow-cli-aligned cookie store
+            clean_gflow_env = {k: v for k, v in clean_env.items() if k != "FLEET_DISABLE_GFLOW_BASIC_STORE"}
+            with mock.patch.dict(os.environ, clean_gflow_env, clear=True), mock.patch(
                 "fleet_hub.gflow_wire_probe.Path.home", return_value=home_dir
             ):
                 primary_ck = home_dir / ".config" / "ultra-maximizer" / "gflow_cookies.json"
@@ -1798,15 +1799,18 @@ class TestFleetHub(unittest.TestCase):
                 primary_ck.write_text("{}", encoding="utf-8")
                 self.assertEqual(gflow_wire_probe._discover_cookie_cache_path(), primary_ck)
 
-                self.assertEqual(gflow_wire_probe._browser_password_store_args(), [])
-                with mock.patch.dict(os.environ, {"FLEET_ALLOW_PLAINTEXT_COOKIE_STORE": "1"}):
-                    self.assertEqual(gflow_wire_probe._browser_password_store_args(), ["--password-store=basic"])
+                self.assertEqual(gflow_wire_probe._browser_password_store_args(), ["--password-store=basic"])
+                with mock.patch.dict(os.environ, {"FLEET_DISABLE_GFLOW_BASIC_STORE": "1"}):
+                    self.assertEqual(gflow_wire_probe._browser_password_store_args(), [])
 
-            # 3. gcp_credits_probe excludes --password-store=basic unless explicitly enabled
-            with mock.patch.dict(os.environ, clean_env, clear=True):
+            # 3. gcp_credits_probe keeps OS keychain for dedicated gcp-profile, aligns basic store only for opt-in or gflow profile fallback
+            with mock.patch.dict(os.environ, clean_gflow_env, clear=True):
                 self.assertNotIn("--password-store=basic", gcp_credits_probe._browser_launch_args())
+                self.assertIn("--password-store=basic", gcp_credits_probe._browser_launch_args(is_gflow_profile=True))
                 with mock.patch.dict(os.environ, {"FLEET_ALLOW_PLAINTEXT_COOKIE_STORE": "1"}):
                     self.assertIn("--password-store=basic", gcp_credits_probe._browser_launch_args())
+                with mock.patch.dict(os.environ, {"FLEET_DISABLE_GFLOW_BASIC_STORE": "1"}):
+                    self.assertNotIn("--password-store=basic", gcp_credits_probe._browser_launch_args(is_gflow_profile=True))
 
             # 4. LaunchAgent PATH includes ~/.local/bin and /opt/homebrew/bin even from minimal env PATH
             plist_out = root / "io.test.plist"

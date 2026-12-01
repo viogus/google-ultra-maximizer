@@ -189,9 +189,11 @@ def _proxy_kwargs() -> dict[str, Any]:
     return {}
 
 
-def _browser_launch_args() -> list[str]:
+def _browser_launch_args(is_gflow_profile: bool = False) -> list[str]:
     args = ["--disable-blink-features=AutomationControlled"]
-    if os.environ.get("FLEET_ALLOW_PLAINTEXT_COOKIE_STORE", "").strip().lower() in ("1", "true", "yes"):
+    allow_plain = os.environ.get("FLEET_ALLOW_PLAINTEXT_COOKIE_STORE", "").strip().lower() in ("1", "true", "yes")
+    disable_gflow_basic = os.environ.get("FLEET_DISABLE_GFLOW_BASIC_STORE", "").strip().lower() in ("1", "true", "yes")
+    if allow_plain or (is_gflow_profile and not disable_gflow_basic):
         args.insert(0, "--password-store=basic")
     return args
 
@@ -199,9 +201,11 @@ def _browser_launch_args() -> list[str]:
 async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     from playwright.async_api import async_playwright
 
+    dedicated_dir = Path.home() / ".config" / "ultra-maximizer" / "gcp-profile"
     profile_dir, channel = _resolve_profile_dir()
     if login_mode:
-        profile_dir = Path.home() / ".config" / "ultra-maximizer" / "gcp-profile"
+        profile_dir = dedicated_dir
+    is_gflow_profile = (not login_mode) and (profile_dir != dedicated_dir)
     profile_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(profile_dir, 0o700)
@@ -220,7 +224,7 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     launch_kwargs: dict[str, Any] = {
         "user_data_dir": str(profile_dir),
         "headless": not login_mode,
-        "args": _browser_launch_args(),
+        "args": _browser_launch_args(is_gflow_profile=is_gflow_profile),
         **_proxy_kwargs(),
     }
     if channel and channel != "chromium":
