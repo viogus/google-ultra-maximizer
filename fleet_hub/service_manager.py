@@ -17,6 +17,7 @@ from .config import (
     HUB_ROOT,
     PROJECTS_ROOT,
     SECRETS_ENV_PATH,
+    WORKSPACE_ROOT,
     WORKTREES_ROOT,
     detect_ai_hub,
     load_secrets,
@@ -70,6 +71,26 @@ def _detect_macos_plist() -> tuple[str, Path]:
     return NEW_LAUNCHD_LABEL, agents_dir / f"{NEW_LAUNCHD_LABEL}.plist"
 
 
+def _launchd_path_env() -> str:
+    """Build a clean, deduplicated PATH for persistent macOS LaunchAgent execution."""
+    candidates = [
+        str(Path.home() / ".local" / "bin"),
+        str(WORKSPACE_ROOT / "tools" / "npm-global" / "bin"),
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    seen: list[str] = []
+    for item in candidates:
+        if item and item not in seen:
+            seen.append(item)
+    return ":".join(seen)
+
+
 def _macos_service_action(action: str) -> tuple[bool, str]:
     uid = os.getuid()
     label, plist_path = _detect_macos_plist()
@@ -77,6 +98,11 @@ def _macos_service_action(action: str) -> tuple[bool, str]:
     if label == LEGACY_LAUNCHD_LABEL:
         log_dir = Path.home() / ".config" / "fleet-hub"
     log_dir.mkdir(parents=True, exist_ok=True)
+    if log_dir.name in ("ultra-maximizer", "fleet-hub"):
+        try:
+            os.chmod(log_dir, 0o700)
+        except OSError:
+            pass
 
     if action == "status":
         proc = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True, text=True)
@@ -103,7 +129,7 @@ def _macos_service_action(action: str) -> tuple[bool, str]:
         if wrapper
         else [sys.executable, fleet_cli, "daemon"]
     )
-    path_env = os.environ.get("PATH", f"{Path.home() / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    path_env = _launchd_path_env()
     env_vars: dict[str, str] = {"PATH": path_env}
     if secrets.fleet_proxy:
         env_vars["HTTP_PROXY"] = secrets.fleet_proxy

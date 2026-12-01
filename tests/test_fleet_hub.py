@@ -1755,6 +1755,99 @@ class TestFleetHub(unittest.TestCase):
             )
             self.assertIn("40%", v_no_5h["headline_en"])
 
+    def test_security_hardening_paths_cookie_store_and_pinned_bootstrap(self) -> None:
+        import plistlib
+        import subprocess
+        from fleet_hub import gcp_credits_probe
+        from fleet_hub.config import _discover_secrets_path
+        from fleet_hub.service_manager import _macos_service_action
+
+        with tempfile.TemporaryDirectory(prefix="fleet-sec-plan2-") as td:
+            root = Path(td)
+            home_dir = root / "home"
+            home_dir.mkdir()
+
+            # 1. _discover_secrets_path() defaults to primary, falls back to legacy only when legacy exists
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("FLEET_SECRETS_PATH", "FLEET_ALLOW_PLAINTEXT_COOKIE_STORE")}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch("fleet_hub.config.Path.home", return_value=home_dir):
+                primary_sec = home_dir / ".config" / "ultra-maximizer" / "secrets.env"
+                legacy_sec = home_dir / ".config" / "fleet-hub" / "secrets.env"
+                self.assertEqual(_discover_secrets_path(), primary_sec)
+
+                legacy_sec.parent.mkdir(parents=True, exist_ok=True)
+                legacy_sec.write_text("FLEET_PORT=7788\n", encoding="utf-8")
+                self.assertEqual(_discover_secrets_path(), legacy_sec)
+
+                primary_sec.parent.mkdir(parents=True, exist_ok=True)
+                primary_sec.write_text("FLEET_PORT=7788\n", encoding="utf-8")
+                self.assertEqual(_discover_secrets_path(), primary_sec)
+
+            # 2. gflow_wire_probe cookie path precedence & opt-in plaintext cookie store
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch(
+                "fleet_hub.gflow_wire_probe.Path.home", return_value=home_dir
+            ):
+                primary_ck = home_dir / ".config" / "ultra-maximizer" / "gflow_cookies.json"
+                legacy_ck = home_dir / ".config" / "fleet-hub" / "gflow_cookies.json"
+                self.assertEqual(gflow_wire_probe._discover_cookie_cache_path(), primary_ck)
+
+                legacy_ck.parent.mkdir(parents=True, exist_ok=True)
+                legacy_ck.write_text("{}", encoding="utf-8")
+                self.assertEqual(gflow_wire_probe._discover_cookie_cache_path(), legacy_ck)
+
+                primary_ck.parent.mkdir(parents=True, exist_ok=True)
+                primary_ck.write_text("{}", encoding="utf-8")
+                self.assertEqual(gflow_wire_probe._discover_cookie_cache_path(), primary_ck)
+
+                self.assertEqual(gflow_wire_probe._browser_password_store_args(), [])
+                with mock.patch.dict(os.environ, {"FLEET_ALLOW_PLAINTEXT_COOKIE_STORE": "1"}):
+                    self.assertEqual(gflow_wire_probe._browser_password_store_args(), ["--password-store=basic"])
+
+            # 3. gcp_credits_probe excludes --password-store=basic unless explicitly enabled
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertNotIn("--password-store=basic", gcp_credits_probe._browser_launch_args())
+                with mock.patch.dict(os.environ, {"FLEET_ALLOW_PLAINTEXT_COOKIE_STORE": "1"}):
+                    self.assertIn("--password-store=basic", gcp_credits_probe._browser_launch_args())
+
+            # 4. LaunchAgent PATH includes ~/.local/bin and /opt/homebrew/bin even from minimal env PATH
+            plist_out = root / "io.test.plist"
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}), mock.patch(
+                "fleet_hub.service_manager.Path.home", return_value=home_dir
+            ), mock.patch(
+                "fleet_hub.service_manager._detect_macos_plist", return_value=("io.test", plist_out)
+            ), mock.patch(
+                "fleet_hub.service_manager.load_secrets", return_value=RuntimeSecrets()
+            ), mock.patch(
+                "fleet_hub.service_manager.subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+            ):
+                ok_inst, _ = _macos_service_action("install")
+                self.assertTrue(ok_inst)
+                parsed_plist = plistlib.loads(plist_out.read_bytes())
+                path_parts = parsed_plist["EnvironmentVariables"]["PATH"].split(":")
+                self.assertIn(str(home_dir / ".local" / "bin"), path_parts)
+                self.assertIn("/opt/homebrew/bin", path_parts)
+
+            # 5. bootstrap.sh refuses unpinned git refs before touching the filesystem
+            boot_home = root / "boot-home"
+            boot_ws = root / "boot-ws"
+            boot_env = dict(os.environ)
+            boot_env.update(
+                {
+                    "HOME": str(boot_home),
+                    "FLEET_WORKSPACE_ROOT": str(boot_ws),
+                    "AGY_LENS_REF": "main",
+                }
+            )
+            proc = subprocess.run(
+                ["bash", str(HUB_ROOT / "scripts" / "bootstrap.sh"), "--with-wheels"],
+                env=boot_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("unpinned", (proc.stdout + proc.stderr).lower())
+            self.assertFalse(boot_home.exists())
+            self.assertFalse(boot_ws.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

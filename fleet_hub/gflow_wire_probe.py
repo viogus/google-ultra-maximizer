@@ -40,7 +40,23 @@ except ImportError as exc:
     class ProfileLockedError(Exception):
         pass
 
-COOKIE_CACHE_PATH = Path.home() / ".config" / "fleet-hub" / "gflow_cookies.json"
+def _discover_cookie_cache_path() -> Path:
+    primary = Path.home() / ".config" / "ultra-maximizer" / "gflow_cookies.json"
+    legacy = Path.home() / ".config" / "fleet-hub" / "gflow_cookies.json"
+    if primary.exists():
+        return primary
+    if legacy.exists():
+        return legacy
+    return primary
+
+
+def _browser_password_store_args() -> list[str]:
+    if os.environ.get("FLEET_ALLOW_PLAINTEXT_COOKIE_STORE", "").strip().lower() in ("1", "true", "yes"):
+        return ["--password-store=basic"]
+    return []
+
+
+COOKIE_CACHE_PATH = _discover_cookie_cache_path()
 DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
@@ -62,6 +78,11 @@ def _write_cookie_store(profiles: dict[str, Any]) -> None:
         COOKIE_CACHE_PATH.unlink(missing_ok=True)
         return
     COOKIE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if COOKIE_CACHE_PATH.parent.name in ("ultra-maximizer", "fleet-hub"):
+        try:
+            os.chmod(COOKIE_CACHE_PATH.parent, 0o700)
+        except OSError:
+            pass
     tmp = COOKIE_CACHE_PATH.with_name(f".{COOKIE_CACHE_PATH.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -111,7 +132,7 @@ def _clear_cookies(profile_name: str) -> None:
 
 
 async def _extract_cookies_headless(profile_dir: Path, profile_name: str = "default") -> list[list[str]]:
-    """Extract flow.google.com cookies via strictly headless Chrome (--password-store=basic)."""
+    """Extract flow.google.com cookies via strictly headless Chrome using the system keychain by default."""
     from playwright.async_api import async_playwright
 
     channel = channel_for_profile(profile_dir)
@@ -121,7 +142,7 @@ async def _extract_cookies_headless(profile_dir: Path, profile_name: str = "defa
             user_data_dir=str(profile_dir),
             channel=channel,
             headless=True,
-            args=["--password-store=basic", *disable_features_args(BrowserEngine.PLAYWRIGHT)],
+            args=[*_browser_password_store_args(), *disable_features_args(BrowserEngine.PLAYWRIGHT)],
             **browser_proxy_kwargs(get_settings().browser_proxy),
         )
         try:

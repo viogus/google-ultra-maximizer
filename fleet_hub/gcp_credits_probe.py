@@ -189,6 +189,13 @@ def _proxy_kwargs() -> dict[str, Any]:
     return {}
 
 
+def _browser_launch_args() -> list[str]:
+    args = ["--disable-blink-features=AutomationControlled"]
+    if os.environ.get("FLEET_ALLOW_PLAINTEXT_COOKIE_STORE", "").strip().lower() in ("1", "true", "yes"):
+        args.insert(0, "--password-store=basic")
+    return args
+
+
 async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     from playwright.async_api import async_playwright
 
@@ -196,6 +203,12 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     if login_mode:
         profile_dir = Path.home() / ".config" / "ultra-maximizer" / "gcp-profile"
     profile_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(profile_dir, 0o700)
+        if profile_dir.parent.name in ("ultra-maximizer", "fleet-hub"):
+            os.chmod(profile_dir.parent, 0o700)
+    except OSError:
+        pass
 
     account_id = os.environ.get("GCP_BILLING_ACCOUNT_ID", "").strip()
     target_url = (
@@ -207,7 +220,7 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     launch_kwargs: dict[str, Any] = {
         "user_data_dir": str(profile_dir),
         "headless": not login_mode,
-        "args": ["--password-store=basic", "--disable-blink-features=AutomationControlled"],
+        "args": _browser_launch_args(),
         **_proxy_kwargs(),
     }
     if channel and channel != "chromium":

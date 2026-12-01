@@ -14,6 +14,11 @@ _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 def write_private_text(path: Path, content: str) -> None:
     """Atomically write a 0600 file without a world-readable creation window."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.name in ("ultra-maximizer", "fleet-hub"):
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -61,7 +66,9 @@ def _discover_secrets_path() -> Path:
     legacy = Path.home() / ".config" / "fleet-hub" / "secrets.env"
     if primary.exists():
         return primary
-    return legacy
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 HUB_ROOT = _discover_hub_root()

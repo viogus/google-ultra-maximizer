@@ -17,6 +17,14 @@ fi
 WITH_WHEELS=0
 WITH_SKILLS=0
 START_SERVICE=0
+ALLOW_UNPINNED=0
+
+AGY_LENS_REF="${AGY_LENS_REF:-34d70e7f66d197be57526c8e536002f1f60bcfc1}"
+MATTPOCOCK_SKILLS_REF="${MATTPOCOCK_SKILLS_REF:-fe3b143d813e0d9f0b22531e4e4c5f239745d643}"
+AGENT_DESKTOP_REPO_REF="${AGENT_DESKTOP_REPO_REF:-43d839c169979447d3f2773193fc99e41ee7fcde}"
+AGENT_DESKTOP_NPM_VERSION="${AGENT_DESKTOP_NPM_VERSION:-1.4.0}"
+ANTIGRAVITY_USAGE_NPM_VERSION="${ANTIGRAVITY_USAGE_NPM_VERSION:-0.2.9}"
+APPRISE_VERSION="${APPRISE_VERSION:-2.3.0}"
 
 for arg in "$@"; do
   case "$arg" in
@@ -34,6 +42,9 @@ for arg in "$@"; do
       WITH_WHEELS=1
       WITH_SKILLS=1
       ;;
+    --allow-unpinned)
+      ALLOW_UNPINNED=1
+      ;;
     --start-service)
       START_SERVICE=1
       ;;
@@ -46,9 +57,10 @@ Usage:
 
 Options:
   --minimal         Install core CLI (`ultra` / `fleet`) + initialize config only (default)
-  --with-wheels     Also install core open-source wheels (`agy-lens`, `agent-desktop`, `antigravity-usage`, `apprise`)
-  --with-skills     Also install curated `mattpocock/skills`, `agent-desktop`, `ultra-quota-advisor`, and `gemini-web-research` into ~/.agents/skills
+  --with-wheels     Also install pinned open-source wheels (`agy-lens`, `agent-desktop`, `antigravity-usage`, `apprise`)
+  --with-skills     Also install pinned `mattpocock/skills`, `agent-desktop`, `ultra-quota-advisor`, and `gemini-web-research` into ~/.agents/skills
   --all             Equivalent to `--with-wheels --with-skills`
+  --allow-unpinned  Allow unpinned branch/tag refs or `latest` package versions when overriding pins
   --start-service   Install and start the background daemon (`launchd` on macOS, `systemd --user` on Linux)
   -h, --help        Show this help message
 EOF
@@ -60,6 +72,80 @@ EOF
       ;;
   esac
 done
+
+validate_git_pin() {
+  local label="$1"
+  local ref="$2"
+  if [ -z "${ref}" ]; then
+    echo "Error: ${label} git ref must not be empty." >&2
+    exit 1
+  fi
+  if [ "${ALLOW_UNPINNED}" -ne 1 ] && [[ ! "${ref}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Error: unpinned git ref for ${label} ('${ref}'). Provide a 40-char SHA or pass --allow-unpinned." >&2
+    exit 1
+  fi
+}
+
+validate_pkg_pin() {
+  local label="$1"
+  local ver="$2"
+  if [ -z "${ver}" ]; then
+    echo "Error: ${label} version must not be empty." >&2
+    exit 1
+  fi
+  if [ "${ALLOW_UNPINNED}" -ne 1 ] && [ "${ver}" = "latest" ]; then
+    echo "Error: unpinned package version for ${label} ('${ver}'). Pin an exact version or pass --allow-unpinned." >&2
+    exit 1
+  fi
+}
+
+clone_pinned() {
+  local repo_url="$1"
+  local dest="$2"
+  local ref="$3"
+  local sparse_path="${4:-}"
+  if [ ! -d "${dest}/.git" ]; then
+    rm -rf "${dest}"
+    mkdir -p "${dest}"
+    git -C "${dest}" init -q
+    git -C "${dest}" remote add origin "${repo_url}"
+    if [ -n "${sparse_path}" ]; then
+      git -C "${dest}" sparse-checkout init --cone
+      git -C "${dest}" sparse-checkout set "${sparse_path}"
+    fi
+  elif [ -n "${sparse_path}" ]; then
+    git -C "${dest}" sparse-checkout init --cone >/dev/null 2>&1 || true
+    git -C "${dest}" sparse-checkout set "${sparse_path}"
+  fi
+  if [ "${ALLOW_UNPINNED}" -eq 1 ] && [ "${ref}" = "HEAD" ]; then
+    git -C "${dest}" fetch --depth 1 origin HEAD
+    git -C "${dest}" checkout -q --detach FETCH_HEAD
+    return 0
+  fi
+  git -C "${dest}" fetch --depth 1 origin "${ref}"
+  if [[ "${ref}" =~ ^[0-9a-f]{40}$ ]]; then
+    git -C "${dest}" checkout -q --detach "${ref}"
+    local actual_sha
+    actual_sha="$(git -C "${dest}" rev-parse HEAD)"
+    if [ "${actual_sha}" != "${ref}" ]; then
+      echo "Error: expected SHA ${ref} in ${dest}, got ${actual_sha}" >&2
+      exit 1
+    fi
+  else
+    git -C "${dest}" checkout -q --detach FETCH_HEAD
+  fi
+}
+
+if [ "${WITH_WHEELS}" -eq 1 ]; then
+  validate_git_pin "AGY_LENS_REF" "${AGY_LENS_REF}"
+  validate_pkg_pin "AGENT_DESKTOP_NPM_VERSION" "${AGENT_DESKTOP_NPM_VERSION}"
+  validate_pkg_pin "ANTIGRAVITY_USAGE_NPM_VERSION" "${ANTIGRAVITY_USAGE_NPM_VERSION}"
+  validate_pkg_pin "APPRISE_VERSION" "${APPRISE_VERSION}"
+fi
+if [ "${WITH_SKILLS}" -eq 1 ]; then
+  validate_git_pin "MATTPOCOCK_SKILLS_REF" "${MATTPOCOCK_SKILLS_REF}"
+  validate_git_pin "AGENT_DESKTOP_REPO_REF" "${AGENT_DESKTOP_REPO_REF}"
+fi
 
 echo "==> Checking prerequisites (Python >= 3.9, git)..."
 if ! command -v python3 >/dev/null 2>&1; then
@@ -86,16 +172,13 @@ echo "==> Initializing workspace & config (${WORKSPACE_ROOT})..."
 "${BIN_DIR}/ultra" init
 
 if [ "${WITH_WHEELS}" -eq 1 ]; then
-  echo "==> Installing recommended open-source wheels..."
+  echo "==> Installing pinned open-source wheels..."
   VENDOR_DIR="${WORKSPACE_ROOT}/tools/vendor"
   NPM_PREFIX="${WORKSPACE_ROOT}/tools/npm-global"
   mkdir -p "${VENDOR_DIR}" "${NPM_PREFIX}"
 
-  if [ ! -d "${VENDOR_DIR}/agy-lens/.git" ]; then
-    echo "  -> Cloning Aoike123/agy-lens..."
-    git clone --depth 1 https://github.com/Aoike123/agy-lens.git "${VENDOR_DIR}/agy-lens" || \
-      echo "  [warn] agy-lens clone failed."
-  fi
+  echo "  -> Fetching Aoike123/agy-lens (${AGY_LENS_REF})..."
+  clone_pinned "https://github.com/Aoike123/agy-lens.git" "${VENDOR_DIR}/agy-lens" "${AGY_LENS_REF}"
   if [ -d "${VENDOR_DIR}/agy-lens" ]; then
     mkdir -p "${HOME}/.gemini/config/plugins"
     ln -sfn "${VENDOR_DIR}/agy-lens" "${HOME}/.gemini/config/plugins/agy-lens"
@@ -104,8 +187,10 @@ if [ "${WITH_WHEELS}" -eq 1 ]; then
   fi
 
   if command -v npm >/dev/null 2>&1; then
-    echo "  -> Installing vercel-labs/agent-desktop and antigravity-usage via npm..."
-    npm install -g --prefix "${NPM_PREFIX}" agent-desktop antigravity-usage || \
+    echo "  -> Installing vercel-labs/agent-desktop@${AGENT_DESKTOP_NPM_VERSION} and antigravity-usage@${ANTIGRAVITY_USAGE_NPM_VERSION} via npm..."
+    npm install -g --prefix "${NPM_PREFIX}" \
+      "agent-desktop@${AGENT_DESKTOP_NPM_VERSION}" \
+      "antigravity-usage@${ANTIGRAVITY_USAGE_NPM_VERSION}" || \
       echo "  [warn] npm wheel installation failed."
     [ -x "${NPM_PREFIX}/bin/agent-desktop" ] && ln -sf "${NPM_PREFIX}/bin/agent-desktop" "${BIN_DIR}/agent-desktop"
     [ -x "${NPM_PREFIX}/bin/antigravity-usage" ] && ln -sf "${NPM_PREFIX}/bin/antigravity-usage" "${BIN_DIR}/antigravity-usage"
@@ -113,24 +198,27 @@ if [ "${WITH_WHEELS}" -eq 1 ]; then
     echo "  [skip] npm not found; install Node.js >= 18 to install agent-desktop and antigravity-usage."
   fi
 
+  APPRISE_SPEC="apprise==${APPRISE_VERSION}"
+  if [ "${APPRISE_VERSION}" = "latest" ]; then
+    APPRISE_SPEC="apprise"
+  fi
   if command -v uv >/dev/null 2>&1; then
-    echo "  -> Installing caronc/apprise via uv..."
-    uv tool install apprise || true
+    echo "  -> Installing caronc/apprise (${APPRISE_SPEC}) via uv..."
+    uv tool install --upgrade "${APPRISE_SPEC}" || true
   elif command -v pip3 >/dev/null 2>&1; then
-    echo "  -> Installing caronc/apprise via pip3 --user..."
-    pip3 install --user apprise || true
+    echo "  -> Installing caronc/apprise (${APPRISE_SPEC}) via pip3 --user..."
+    pip3 install --user "${APPRISE_SPEC}" || true
   fi
 fi
 
 if [ "${WITH_SKILLS}" -eq 1 ]; then
-  echo "==> Installing curated mattpocock/skills + agent-desktop skills..."
+  echo "==> Installing pinned mattpocock/skills + agent-desktop skills..."
   VENDOR_DIR="${WORKSPACE_ROOT}/tools/vendor"
   SKILLS_TARGET="${HOME}/.agents/skills"
   mkdir -p "${VENDOR_DIR}" "${SKILLS_TARGET}"
 
-  if [ ! -d "${VENDOR_DIR}/mattpocock-skills/.git" ]; then
-    git clone --depth 1 https://github.com/mattpocock/skills.git "${VENDOR_DIR}/mattpocock-skills" || true
-  fi
+  echo "  -> Fetching mattpocock/skills (${MATTPOCOCK_SKILLS_REF})..."
+  clone_pinned "https://github.com/mattpocock/skills.git" "${VENDOR_DIR}/mattpocock-skills" "${MATTPOCOCK_SKILLS_REF}"
   if [ -d "${VENDOR_DIR}/mattpocock-skills/skills" ]; then
     for rel in \
       engineering/codebase-design \
@@ -159,10 +247,8 @@ if [ "${WITH_SKILLS}" -eq 1 ]; then
     done
   fi
 
-  if [ ! -d "${VENDOR_DIR}/agent-desktop-repo/.git" ]; then
-    git clone --depth 1 --filter=blob:none --sparse https://github.com/vercel-labs/agent-desktop.git "${VENDOR_DIR}/agent-desktop-repo" || true
-    [ -d "${VENDOR_DIR}/agent-desktop-repo/.git" ] && git -C "${VENDOR_DIR}/agent-desktop-repo" sparse-checkout set skills || true
-  fi
+  echo "  -> Fetching vercel-labs/agent-desktop skills (${AGENT_DESKTOP_REPO_REF})..."
+  clone_pinned "https://github.com/vercel-labs/agent-desktop.git" "${VENDOR_DIR}/agent-desktop-repo" "${AGENT_DESKTOP_REPO_REF}" "skills"
   if [ -d "${VENDOR_DIR}/agent-desktop-repo/skills" ]; then
     for name in agent-desktop agent-desktop-macos; do
       src="${VENDOR_DIR}/agent-desktop-repo/skills/${name}"
