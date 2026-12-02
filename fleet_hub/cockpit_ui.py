@@ -2166,11 +2166,11 @@ def render_cockpit_page(
     ext_pools.sort(key=lambda p: _EXT_POOL_ORDER.get(str(p.get("pool") or ""), 99))
 
     has_cloud_agy = any(
-        "云端" in str(p.get("badge") or "") or "Cloud API" in str(p.get("badge_en") or "")
+        "云端简化口" in str(p.get("badge") or "") or "Cloud API" in str(p.get("badge_en") or "")
         for p in agy_pools
     )
     if has_cloud_agy and not (agy_bridge and agy_bridge.get("tone") == "live"):
-        runtime_tag = "Antigravity 2.0 · Live Cloud API" if is_en else "Antigravity 2.0 · 云端实时 API"
+        runtime_tag = "Antigravity 2.0 · Cloud API (5h only)" if is_en else "Antigravity 2.0 · 云端简化口 (仅 5h)"
 
     ref_short = refreshed_at[11:19] if len(refreshed_at) >= 19 else refreshed_at
     ref_suffix = (f"Updated {ref_short}" if is_en else f"更新于 {ref_short}") if ref_short else ""

@@ -663,6 +663,19 @@ def _build_card_windows(pool_snap: dict[str, Any], *, live_ok: bool = True) -> l
     return out
 
 
+def _has_rich_local_snapshot(snap: dict[str, Any] | None) -> bool:
+    """Return True when a cached snapshot came from Antigravity 2.0 LS RPC (contains Gemini 4 / weekly buckets)."""
+    if not isinstance(snap, dict):
+        return False
+    if snap.get("source") == "local_ls" or bool(snap.get("ls_version")):
+        return True
+    for key in ("gemini_weekly", "claude_rolling_5h"):
+        bucket = snap.get(key)
+        if isinstance(bucket, dict) and (bucket.get("has_weekly") or isinstance(bucket.get("window_weekly"), dict)):
+            return True
+    return False
+
+
 def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Return both Antigravity quota pool cards plus raw normalized telemetry."""
     snap: dict[str, Any] | None = None
@@ -679,19 +692,25 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
             break
 
     if snap is None:
-        cloud_snap = fetch_quota_via_antigravity_usage()
-        if cloud_snap is not None:
-            db.set_meta("telemetry_agy_quota_json", json.dumps(cloud_snap, ensure_ascii=False))
-            snap = cloud_snap
-            live_ok = True
-
-    if snap is None:
+        cached_snap: dict[str, Any] | None = None
         cached = db.get_meta("telemetry_agy_quota_json", "")
         if cached:
             try:
-                snap = json.loads(cached)
+                parsed_cached = json.loads(cached)
+                if isinstance(parsed_cached, dict):
+                    cached_snap = parsed_cached
             except json.JSONDecodeError:
-                snap = None
+                cached_snap = None
+        if _has_rich_local_snapshot(cached_snap):
+            snap = cached_snap
+        else:
+            cloud_snap = fetch_quota_via_antigravity_usage()
+            if cloud_snap is not None:
+                db.set_meta("telemetry_agy_quota_json", json.dumps(cloud_snap, ensure_ascii=False))
+                snap = cloud_snap
+                live_ok = True
+            else:
+                snap = cached_snap
 
     lens_stats = fetch_agy_lens_summary()
     if lens_stats is not None:
@@ -741,15 +760,16 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
     email_disp = mask_email(str(snap.get("email") or ""), privacy=privacy)
     ver_disp = f" v{snap['ls_version']}" if snap.get("ls_version") else ""
     fetched_short = str(snap.get("fetched_at") or "")[:16]
-    if live_ok and snap.get("source") == "cloud_api":
-        source_badge = "🟢 官方云端 API (antigravity-usage)"
-        source_badge_en = "🟢 Live Cloud API (antigravity-usage)"
+    is_cloud = live_ok and snap.get("source") == "cloud_api"
+    if is_cloud:
+        source_badge = "🟡 云端简化口 (antigravity-usage · 仅 5h，不含周池/Gemini 4)"
+        source_badge_en = "🟡 Cloud API Fallback (antigravity-usage · 5h only, no weekly/Gemini 4)"
     elif live_ok:
         source_badge = f"🟢 官方直连{ver_disp}"
         source_badge_en = f"🟢 Live LS RPC{ver_disp}"
     else:
-        source_badge = f"🟡 离线快照 ({fetched_short}) · 打开 Antigravity 或运行 antigravity-usage login"
-        source_badge_en = f"🟡 Offline Snapshot ({fetched_short}) · Open Antigravity or run antigravity-usage login"
+        source_badge = f"🟡 离线快照 ({fetched_short}) · 打开 Antigravity 实时刷新"
+        source_badge_en = f"🟡 Offline Snapshot ({fetched_short}) · Open Antigravity for live sync"
     lens_tail = ""
     lens_tail_en = ""
     if lens_stats and lens_stats.get("d7_usd", 0) > 0:
@@ -820,7 +840,7 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                 gw.get("is_rolling_5h")
                 or (isinstance(gw.get("hours_left"), (int, float)) and float(gw["hours_left"]) <= 8.5)
             )
-            tone = "warn" if rem < 20.0 else ("live" if live_ok else "stale")
+            tone = "warn" if rem < 20.0 else ("local" if is_cloud else ("live" if live_ok else "stale"))
             reset_zh, reset_en_txt, hours_dyn, _ = _refresh_stale_countdown(
                 str(gw.get("reset_time") or ""),
                 "5h" if gem_is_5h else "weekly",
@@ -934,7 +954,7 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                     "title_en": "Antigravity · Claude 5.5 / OSS 5h Rolling",
                     "badge": source_badge,
                     "badge_en": source_badge_en,
-                    "badge_tone": "warn" if rem5 < 25.0 else ("live" if live_ok else "stale"),
+                    "badge_tone": "warn" if rem5 < 25.0 else ("local" if is_cloud else ("live" if live_ok else "stale")),
                     "primary": f"剩余 {rem5:.1f}%",
                     "primary_en": f"{rem5:.1f}% left",
                     "detail": f"{reset5_zh} · {fams5_txt}{c5_note_zh}",

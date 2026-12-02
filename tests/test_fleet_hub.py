@@ -3031,12 +3031,49 @@ class TestFleetHub(unittest.TestCase):
             self.assertTrue(meta_cloud["live"])
             self.assertEqual(meta_cloud["source"], "cloud_api")
             self.assertEqual(len(cards), 2)
-            self.assertIn("官方云端 API", cards[0]["badge"])
+            self.assertIn("云端简化口", cards[0]["badge"])
+            self.assertEqual(cards[0]["badge_tone"], "local")
             self.assertAlmostEqual(cards[0]["pct"], 91.5, places=1)
             self.assertEqual(cards[1]["pct"], 100.0)
             self.assertIn("待唤醒", cards[1]["meta"]["reset_text"])
             self.assertNotIn("未知重置时间", cards[1]["detail"])
             self.assertIn("b***@example.com", cards[0]["detail"])
+
+            # Do NOT overwrite a richer local_ls dual-window snapshot with legacy cloudcode-pa 100% fallback
+            rich_local = {
+                "email": "bob@example.com",
+                "tier": "Google AI Ultra",
+                "ls_version": "2.37.0",
+                "source": "local_ls",
+                "fetched_at": "2026-12-02T23:50:00+08:00",
+                "gemini_weekly": {
+                    "remaining_pct": 81.3,
+                    "has_weekly": True,
+                    "window_5h": {"kind": "5h", "remaining_pct": 81.3, "reset_time": "2099-01-01T01:00:00Z", "reset_text": "1h 56m 后重置"},
+                    "window_weekly": {"kind": "weekly", "remaining_pct": 88.6, "reset_time": "2099-01-07T00:00:00Z", "reset_text": "5天 14小时后重置"},
+                    "families": ["Gemini 4 Neon"],
+                },
+                "claude_rolling_5h": {
+                    "remaining_pct": 6.9,
+                    "has_weekly": True,
+                    "window_5h": {"kind": "5h", "remaining_pct": 100.0, "reset_time": "", "reset_text": "待唤醒（首请求启动 5h 计时）", "idle_unstarted": True},
+                    "window_weekly": {"kind": "weekly", "remaining_pct": 6.9, "reset_time": "2099-01-01T18:00:00Z", "reset_text": "18h 2m 后重置"},
+                    "families": ["Claude Opus 5.5"],
+                },
+            }
+            db.set_meta("telemetry_agy_quota_json", json.dumps(rich_local))
+            with (
+                mock.patch("fleet_hub.agy_quota_probe.discover_daemon_endpoints", return_value=[]),
+                mock.patch("fleet_hub.agy_quota_probe.fetch_quota_via_antigravity_usage") as m_cloud,
+                mock.patch("fleet_hub.agy_quota_probe.fetch_agy_lens_summary", return_value=None),
+            ):
+                cards_rich, meta_rich = agy_quota_probe.probe_antigravity_quotas(db, privacy=True)
+            m_cloud.assert_not_called()
+            self.assertFalse(meta_rich["live"])
+            self.assertIn("离线快照", cards_rich[0]["badge"])
+            self.assertEqual(cards_rich[0]["pct_5h"], 81.3)
+            self.assertEqual(cards_rich[0]["pct_weekly"], 88.6)
+            self.assertEqual(cards_rich[1]["pct_weekly"], 6.9)
 
             # 2. System proxy auto-detection ignores ambient NO_PROXY/global env leakage & avoids invalid SOCKS in ProxyHandler
             sec_auto = RuntimeSecrets(fleet_proxy="", fleet_auto_proxy_port=1082)
@@ -3135,7 +3172,7 @@ class TestFleetHub(unittest.TestCase):
                 lang="zh",
             )
             self.assertIn("gauge-head", page)
-            self.assertIn("官方云端 API (antigravity-usage)", page)
+            self.assertIn("云端简化口", page)
             self.assertIn("更新于 23:20:15", page)
             self.assertIn("initAutoRefresh", page)
             self.assertIn("INITIAL_STATE_SIG", page)
