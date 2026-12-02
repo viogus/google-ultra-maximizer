@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import os
 import re
+import secrets as _secrets
 import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SECRETS_WRITE_LOCK = threading.Lock()
+
+
+def has_disallowed_control_chars(val: str) -> bool:
+    """Return True if val contains ASCII controls, NUL, or ASCII/Unicode line breaks."""
+    if len(val.splitlines()) > 1:
+        return True
+    return any(ord(ch) < 32 or ch in ("\x7f", "\x85", "\u2028", "\u2029") for ch in val)
+
+
+def _split_env_lines(text: str) -> list[str]:
+    """Split secrets.env strictly on ASCII LF (ignoring trailing CR) without splitting on Unicode line seps."""
+    return [ln.rstrip("\r") for ln in text.split("\n")]
 
 
 def write_private_text(path: Path, content: str) -> None:
@@ -19,8 +34,9 @@ def write_private_text(path: Path, content: str) -> None:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{_secrets.token_hex(4)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
@@ -171,7 +187,7 @@ class RuntimeSecrets:
     def all_notify_urls(self) -> list[str]:
         """Return deduplicated Apprise notification URLs including derived Telegram channel."""
         urls: list[str] = []
-        for token in self.fleet_notify_urls.replace(";", "\n").replace(",", "\n").splitlines():
+        for token in re.split(r"[,;\r\n]+", self.fleet_notify_urls):
             cleaned = token.strip()
             if cleaned and cleaned not in urls:
                 urls.append(cleaned)
@@ -214,7 +230,7 @@ def load_secrets(secrets_path: Path = SECRETS_ENV_PATH) -> RuntimeSecrets:
     """Parse secrets.env safely without logging secret values."""
     raw: dict[str, str] = {}
     if secrets_path.exists():
-        for line in secrets_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in _split_env_lines(secrets_path.read_text(encoding="utf-8", errors="replace")):
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -271,44 +287,51 @@ def load_secrets(secrets_path: Path = SECRETS_ENV_PATH) -> RuntimeSecrets:
 
 def save_settings_patch(updates: dict[str, str], secrets_path: Path = SECRETS_ENV_PATH) -> Path:
     """Safely update or append settings in secrets.env while preserving comments and untouched keys."""
-    secrets_path.parent.mkdir(parents=True, exist_ok=True)
-    existing_lines = (
-        secrets_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if secrets_path.exists()
-        else []
-    )
     remaining: dict[str, str] = {}
     for k, v in updates.items():
         k_clean = str(k).strip()
         if not _ENV_KEY_RE.fullmatch(k_clean):
             raise ValueError(f"Invalid env key: {k!r}")
         v_clean = str(v).strip()
-        if any(ch in v_clean for ch in ("\r", "\n", "\x00")):
+        if has_disallowed_control_chars(v_clean):
             raise ValueError(f"Control characters are not allowed in setting {k_clean}")
         remaining[k_clean] = v_clean
 
-    new_lines: list[str] = []
+    with _SECRETS_WRITE_LOCK:
+        secrets_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_lines = (
+            _split_env_lines(secrets_path.read_text(encoding="utf-8", errors="replace"))
+            if secrets_path.exists()
+            else []
+        )
 
-    for line in existing_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in line:
-            new_lines.append(line)
-            continue
-        key, _ = line.split("=", 1)
-        k_clean = key.strip()
-        if k_clean in remaining:
-            val = remaining.pop(k_clean)
+        new_lines: list[str] = []
+        handled: set[str] = set()
+
+        for line in existing_lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in line:
+                new_lines.append(line)
+                continue
+            key, _ = line.split("=", 1)
+            k_clean = key.strip()
+            if k_clean in handled:
+                continue
+            if k_clean in remaining:
+                handled.add(k_clean)
+                val = remaining.pop(k_clean)
+                if val:
+                    new_lines.append(f"{k_clean}={val}")
+                # If val is empty string for a non-secret calibration field, omit to reset to default
+            else:
+                new_lines.append(line)
+
+        for k_clean, val in remaining.items():
             if val:
                 new_lines.append(f"{k_clean}={val}")
-            # If val is empty string for a non-secret calibration field, omit to reset to default
-        else:
-            new_lines.append(line)
 
-    for k_clean, val in remaining.items():
-        if val:
-            new_lines.append(f"{k_clean}={val}")
-
-    write_private_text(secrets_path, "\n".join(new_lines).rstrip() + "\n")
+        body = "\n".join(new_lines).rstrip("\n")
+        write_private_text(secrets_path, (body + "\n") if body else "")
     return secrets_path
 
 
@@ -321,11 +344,27 @@ def mask_email(email: str, privacy: bool = False) -> str:
     return f"{prefix}***@{domain}"
 
 
+_GDRIVE_EMAIL_RE = re.compile(r"GoogleDrive-([^/\\\s]+)")
+_INLINE_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
 def redact_path(path_str: str, privacy: bool = False) -> str:
-    """Replace user home directory prefix with ~ when privacy mode is enabled."""
+    """Replace user home directory prefix with ~ and mask embedded Drive emails when privacy mode is enabled."""
     if not privacy or not path_str:
         return path_str
     home_str = str(Path.home())
-    if path_str.startswith(home_str):
-        return "~" + path_str[len(home_str) :]
-    return path_str
+    out = path_str
+    if out == home_str or out.startswith(home_str + os.sep) or out.startswith(home_str + "/"):
+        out = "~" + out[len(home_str) :]
+    return _GDRIVE_EMAIL_RE.sub(lambda m: "GoogleDrive-" + mask_email(m.group(1), privacy=True), out)
+
+
+def redact_text_privacy(text: str, privacy: bool = False) -> str:
+    """Redact user home paths, GoogleDrive mount emails, and inline emails when privacy mode is enabled."""
+    if not privacy or not text:
+        return text
+    home_str = str(Path.home())
+    home_pat = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(home_str)}(?=$|[/\\\s\"'`),;:])")
+    out = home_pat.sub("~", text)
+    out = _GDRIVE_EMAIL_RE.sub(lambda m: "GoogleDrive-" + mask_email(m.group(1), privacy=True), out)
+    return _INLINE_EMAIL_RE.sub(lambda m: mask_email(m.group(0), privacy=True), out)

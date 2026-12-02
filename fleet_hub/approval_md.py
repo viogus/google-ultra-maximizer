@@ -18,7 +18,7 @@ _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
 def _clean_inline(text: str) -> str:
-    return re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+    return re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", str(text or "")).strip()
 
 
 def _clean_code_block(text: str) -> str:
@@ -34,10 +34,11 @@ def _clean_code_block(text: str) -> str:
 
 
 def _iter_unquoted_approval_lines(markdown_text: str) -> list[str]:
-    """Return non-fenced lines inside the awaiting-approval section (or whole doc if custom)."""
-    lines = markdown_text.splitlines()
+    """Return non-fenced lines inside the first awaiting-approval section (or whole doc if custom)."""
+    lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     has_awaiting_heading = any(ln.startswith("## 待你拍板") for ln in lines)
     in_section = not has_awaiting_heading
+    entered_section = False
     active_fence: str | None = None
     out: list[str] = []
 
@@ -53,10 +54,13 @@ def _iter_unquoted_approval_lines(markdown_text: str) -> list[str]:
         if active_fence is not None:
             continue
         if has_awaiting_heading:
-            if line.startswith("## 待你拍板"):
+            if line.startswith("## 待你拍板") and not entered_section:
                 in_section = True
+                entered_section = True
                 continue
             if line.startswith("## "):
+                if entered_section:
+                    break
                 in_section = False
                 continue
         if in_section:
@@ -67,7 +71,7 @@ def _iter_unquoted_approval_lines(markdown_text: str) -> list[str]:
 def process_markdown_decisions(db: FleetDB, ai_hub: Path) -> list[str]:
     """Parse user-checked boxes in AI-Projects/_APPROVAL_CENTER.md and act on them."""
     md_path = ai_hub / "_APPROVAL_CENTER.md"
-    if not md_path.exists():
+    if md_path.is_symlink() or not md_path.exists():
         return []
 
     text = md_path.read_text(encoding="utf-8", errors="replace")
@@ -150,13 +154,19 @@ def render_approval_center(db: FleetDB, ai_hub: Path, secrets: RuntimeSecrets) -
     if revise:
         lines.extend(["---", "", f"## 退回修改中（{len(revise)} 项）", ""])
         for t in revise:
-            lines.append(f"- `{t['task_id']}` **[{t['project']}]** {t['title']} — 意见：`{t['revision_note']}`（Worktree: `{t['worktree_path']}`）")
+            lines.append(
+                f"- `{_clean_inline(t['task_id'])}` **[{_clean_inline(t['project'])}]** "
+                f"{_clean_inline(t['title'])} — 意见：`{_clean_inline(t['revision_note'])}`（Worktree: `{_clean_inline(t['worktree_path'])}`）"
+            )
         lines.append("")
 
     if active:
         lines.extend(["---", "", f"## 队列 / 拦截中（{len(active)} 项）", ""])
         for t in active:
-            lines.append(f"- `{t['task_id']}` **[{t['status']}]** [{t['project']}] {t['title']} ({t['cost_summary']})")
+            lines.append(
+                f"- `{_clean_inline(t['task_id'])}` **[{_clean_inline(t['status'])}]** "
+                f"[{_clean_inline(t['project'])}] {_clean_inline(t['title'])} ({_clean_inline(t['cost_summary'])})"
+            )
         lines.append("")
 
     lines.extend(["---", "", f"## 最近已放行归档（近 {len(merged)} 单）", ""])
@@ -164,9 +174,14 @@ def render_approval_center(db: FleetDB, ai_hub: Path, secrets: RuntimeSecrets) -
         lines.append("_暂无已归档审批记录。_")
     else:
         for t in merged:
-            lines.append(f"- ✅ `{t['updated_at']}` **[{t['project']}]** {t['title']} (`{t['head_sha'][:8]}`)")
+            lines.append(
+                f"- ✅ `{_clean_inline(t['updated_at'])}` **[{_clean_inline(t['project'])}]** "
+                f"{_clean_inline(t['title'])} (`{_clean_inline(t['head_sha'])[:8]}`)"
+            )
     lines.append("")
 
+    if md_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked approval center: {md_path}")
     new_content = "\n".join(lines)
     if not md_path.exists() or md_path.read_text(encoding="utf-8", errors="replace") != new_content:
         md_path.write_text(new_content, encoding="utf-8")

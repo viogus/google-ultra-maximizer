@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import secrets
 import sqlite3
 import threading
@@ -66,7 +67,24 @@ class FleetDB:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.db_path.parent.name in ("state", "ultra-maximizer", "fleet-hub"):
+            try:
+                os.chmod(self.db_path.parent, 0o700)
+            except OSError:
+                pass
+        if not self.db_path.exists():
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.close(fd)
         self._init_schema()
+        self._chmod_db_files()
+
+    def _chmod_db_files(self) -> None:
+        for cand in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm")):
+            if cand.exists():
+                try:
+                    os.chmod(cand, 0o600)
+                except OSError:
+                    pass
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -194,9 +212,12 @@ class FleetDB:
             existing = conn.execute("SELECT task_id FROM tasks WHERE task_id = ?", (data["task_id"],)).fetchone()
             if existing:
                 cols = [k for k in data.keys() if k != "task_id"]
-                assigns = ", ".join(f"{c} = ?" for c in cols)
-                vals = [data[c] for c in cols] + [ts, data["task_id"]]
-                conn.execute(f"UPDATE tasks SET {assigns}, updated_at = ? WHERE task_id = ?", vals)
+                if cols:
+                    assigns = ", ".join(f"{c} = ?" for c in cols)
+                    vals = [data[c] for c in cols] + [ts, data["task_id"]]
+                    conn.execute(f"UPDATE tasks SET {assigns}, updated_at = ? WHERE task_id = ?", vals)
+                else:
+                    conn.execute("UPDATE tasks SET updated_at = ? WHERE task_id = ?", (ts, data["task_id"]))
             else:
                 payload = dict(data)
                 payload.setdefault("created_at", ts)
@@ -335,9 +356,43 @@ class FleetDB:
         }
 
     def get_or_create_csrf_token(self) -> str:
-        existing = self.get_meta("cockpit_csrf_token", "")
-        if existing:
-            return existing
+        candidate = secrets.token_hex(24)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('cockpit_csrf_token', ?)",
+                (candidate,),
+            )
+            row = conn.execute("SELECT value FROM meta WHERE key = 'cockpit_csrf_token'").fetchone()
+            return str(row["value"]) if row else candidate
+
+    def rotate_csrf_token(self) -> str:
         token = secrets.token_hex(24)
         self.set_meta("cockpit_csrf_token", token)
         return token
+
+    def get_session_epoch(self) -> int:
+        raw = self.get_meta("cockpit_session_epoch", "1")
+        try:
+            epoch = int(raw)
+            return epoch if epoch >= 1 else 1
+        except (TypeError, ValueError):
+            return 1
+
+    def bump_session_epoch(self) -> int:
+        with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT value FROM meta WHERE key = 'cockpit_session_epoch'").fetchone()
+            try:
+                cur = int(row["value"]) if row else 1
+                if cur < 1:
+                    cur = 1
+            except (TypeError, ValueError):
+                cur = 1
+            nxt = cur + 1
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('cockpit_session_epoch', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(nxt),),
+            )
+            return nxt

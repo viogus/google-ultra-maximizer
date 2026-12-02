@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .agy_quota_probe import discover_daemon_endpoints
-from .config import HUB_ROOT, RuntimeSecrets, resolve_tool_bin, wrap_cmd
+from .config import HUB_ROOT, RuntimeSecrets, redact_path, resolve_tool_bin, wrap_cmd
 
 _BRIDGE_LOCK = threading.Lock()
 _BRIDGE_TS = 0.0
@@ -193,8 +193,8 @@ def probe_agent_desktop() -> dict[str, Any]:
         "tone": "local",
         "status": "🟡 已安装（状态探针超时）",
         "status_en": "🟡 Installed (Probe Timeout)",
-        "detail": str(ad_bin),
-        "detail_en": str(ad_bin),
+        "detail": redact_path(str(ad_bin), privacy=True),
+        "detail_en": redact_path(str(ad_bin), privacy=True),
         "action_url": "",
     }
 
@@ -332,6 +332,7 @@ def _starred_api_path(repository: str) -> str | None:
 def _gh_env(secrets: RuntimeSecrets) -> dict[str, str]:
     env = dict(os.environ)
     env["GH_PROMPT_DISABLED"] = "1"
+    explicit = bool(secrets.fleet_proxy)
     proxy = secrets.fleet_proxy
     if not proxy and secrets.fleet_auto_proxy_port > 0 and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
         try:
@@ -340,10 +341,11 @@ def _gh_env(secrets: RuntimeSecrets) -> dict[str, str]:
         except OSError:
             proxy = ""
     if proxy:
-        env.setdefault("HTTP_PROXY", proxy)
-        env.setdefault("HTTPS_PROXY", proxy)
-        env.setdefault("http_proxy", proxy)
-        env.setdefault("https_proxy", proxy)
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            if explicit:
+                env[k] = proxy
+            else:
+                env.setdefault(k, proxy)
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
     env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env

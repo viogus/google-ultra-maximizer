@@ -5,16 +5,47 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets as _secrets
 import socket
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from .config import RuntimeSecrets, resolve_tool_bin, wrap_cmd
 from .db import FleetDB
 
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_CREDENTIAL_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_ALLOWED_NOTIFY_SCHEMES = frozenset(
+    {
+        "tgram",
+        "telegram",
+        "bark",
+        "discord",
+        "slack",
+        "lark",
+        "feishu",
+        "dingtalk",
+        "wecom",
+        "ntfy",
+        "pover",
+        "pushover",
+        "gotify",
+        "msteams",
+        "matrix",
+        "mailto",
+        "mailtos",
+        "pbul",
+        "pushsafer",
+        "signal",
+        "whatsapp",
+    }
+)
+_TG_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
+_TG_CHAT_RE = re.compile(r"^(?:-?\d+|@[A-Za-z0-9_]{5,})$")
 
 
 def _resolved_proxy(secrets: RuntimeSecrets) -> str:
@@ -30,20 +61,43 @@ def _resolved_proxy(secrets: RuntimeSecrets) -> str:
 
 def _proxy_env(secrets: RuntimeSecrets) -> dict[str, str]:
     env = dict(os.environ)
+    explicit = bool(secrets.fleet_proxy)
     proxy = _resolved_proxy(secrets)
     if proxy:
-        env.setdefault("HTTP_PROXY", proxy)
-        env.setdefault("HTTPS_PROXY", proxy)
-        env.setdefault("http_proxy", proxy)
-        env.setdefault("https_proxy", proxy)
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            if explicit:
+                env[k] = proxy
+            else:
+                env.setdefault(k, proxy)
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
     env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env
 
 
 def _safe_notify_urls(urls: list[str]) -> list[str]:
-    """Filter out option-like arguments or malformed URLs before invoking apprise CLI."""
-    return [u for u in urls if u and not u.startswith("-") and _URL_SCHEME_RE.match(u)]
+    """Filter out option-like arguments, malformed URLs, or non-messaging schemes."""
+    safe: list[str] = []
+    for u in urls:
+        if not u or u.startswith("-") or any(ch.isspace() for ch in u) or not _URL_SCHEME_RE.match(u):
+            continue
+        scheme = u.split("://", 1)[0].lower()
+        if scheme not in _ALLOWED_NOTIFY_SCHEMES:
+            continue
+        safe.append(u)
+    return safe
+
+
+def _scrub_secrets(text: str, secrets: RuntimeSecrets) -> str:
+    """Redact notification URLs, bot tokens, and URI credentials from error/log strings."""
+    cleaned = str(text or "")
+    for secret_val in [*secrets.all_notify_urls(), secrets.telegram_bot_token]:
+        if secret_val:
+            cleaned = cleaned.replace(secret_val, "<redacted>")
+    cleaned = _CREDENTIAL_URI_RE.sub(
+        lambda m: f"{m.group(0).split('://', 1)[0]}://<redacted>",
+        cleaned,
+    )
+    return cleaned
 
 
 def send_notification(secrets: RuntimeSecrets, title: str, body: str) -> tuple[bool, str]:
@@ -54,15 +108,29 @@ def send_notification(secrets: RuntimeSecrets, title: str, body: str) -> tuple[b
 
     apprise_bin = resolve_tool_bin("apprise")
     if apprise_bin is not None:
-        cmd = wrap_cmd([str(apprise_bin), "-t", title, "-b", body, "--", *urls])
+        cfg_dir = Path(tempfile.gettempdir())
+        cfg_path = cfg_dir / f".fleet-apprise-{os.getpid()}-{_secrets.token_hex(6)}.txt"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(cfg_path, flags, 0o600)
         try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(urls) + "\n")
+            os.chmod(cfg_path, 0o600)
+            cmd = wrap_cmd([str(apprise_bin), "-t", title, "-b", body, "--config", str(cfg_path)])
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=_proxy_env(secrets))
             if proc.returncode == 0:
                 return True, f"Apprise 已推送至 {len(urls)} 个通道"
-            err = (proc.stderr or proc.stdout).strip()
+            err = _scrub_secrets((proc.stderr or proc.stdout).strip(), secrets)
             return False, f"Apprise 推送失败: {err[:300]}"
+        except subprocess.TimeoutExpired:
+            return False, "Apprise 推送超时"
         except (subprocess.SubprocessError, OSError) as exc:
-            return False, f"Apprise 执行异常: {exc}"
+            return False, f"Apprise 执行异常: {_scrub_secrets(str(exc), secrets)[:200]}"
+        finally:
+            try:
+                cfg_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # Fallback direct Telegram Bot API only if apprise is absent and Telegram creds are provided.
     if secrets.telegram_enabled:
@@ -78,9 +146,9 @@ def send_notification(secrets: RuntimeSecrets, title: str, body: str) -> tuple[b
         try:
             with opener.open(req, timeout=15) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
-            return bool(res.get("ok")), "Telegram 推送成功" if res.get("ok") else str(res)
+            return bool(res.get("ok")), "Telegram 推送成功" if res.get("ok") else _scrub_secrets(str(res), secrets)[:200]
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-            return False, f"Telegram 推送失败: {exc}"
+            return False, f"Telegram 推送失败: {_scrub_secrets(str(exc), secrets)[:200]}"
 
     return False, "未找到 apprise CLI，请安装 `uv tool install apprise`"
 

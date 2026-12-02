@@ -141,7 +141,11 @@ def parse_gcp_credits_table(
 def _resolve_profile_dir() -> tuple[Path, str]:
     """Locate usable Chrome/Playwright Google session profile across macOS/Linux."""
     dedicated = Path.home() / ".config" / "ultra-maximizer" / "gcp-profile"
-    if (dedicated / "Default").exists() or (dedicated / "Cookies").exists():
+    if (
+        (dedicated / ".gcp_authenticated").exists()
+        or (dedicated / "Default" / "Cookies").exists()
+        or (dedicated / "Cookies").exists()
+    ):
         return dedicated, "chromium"
 
     try:
@@ -153,7 +157,7 @@ def _resolve_profile_dir() -> tuple[Path, str]:
         pname = profile_store.resolve_profile(None)
         pdir = settings.profile_subdir(pname)
         if pdir.exists():
-            return pdir, channel_for_profile(pdir)
+            return pdir, (channel_for_profile(pdir) or "chromium")
     except Exception:
         pass
 
@@ -184,21 +188,30 @@ def _is_profile_lock_error(exc: BaseException) -> bool:
 def _find_installed_playwright_chromium(
     headless: bool,
     browsers_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Locate the highest-revision installed Playwright headless shell or Chromium binary."""
-    base_dir = browsers_dir
-    if base_dir is None:
-        env_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
-        if env_dir:
-            base_dir = Path(env_dir).expanduser()
-        elif platform.system() == "Darwin":
-            base_dir = Path.home() / "Library" / "Caches" / "ms-playwright"
-        else:
-            base_dir = Path.home() / ".cache" / "ms-playwright"
-    if not base_dir.is_dir():
+    search_dirs: list[Path] = []
+    if browsers_dir is not None:
+        search_dirs.append(browsers_dir)
+    else:
+        env_map = os.environ if env is None else env
+        env_dir = str(env_map.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+        if env_dir and env_dir != "0":
+            search_dirs.append(Path(env_dir).expanduser())
+        os_default = (
+            Path.home() / "Library" / "Caches" / "ms-playwright"
+            if platform.system() == "Darwin"
+            else Path.home() / ".cache" / "ms-playwright"
+        )
+        if os_default not in search_dirs:
+            search_dirs.append(os_default)
+
+    existing_dirs = [d for d in search_dirs if d.is_dir()]
+    if not existing_dirs:
         return None
 
-    def _sorted_rev_dirs(prefix: str) -> list[Path]:
+    def _sorted_rev_dirs(base_dir: Path, prefix: str) -> list[Path]:
         pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
         matches: list[tuple[int, Path]] = []
         try:
@@ -215,23 +228,32 @@ def _find_installed_playwright_chromium(
 
     def _find_exec(rev_dir: Path, names: tuple[str, ...]) -> str | None:
         for exe_name in names:
-            for cand in rev_dir.rglob(exe_name):
-                if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
-                    return str(cand)
+            try:
+                cands = sorted(rev_dir.rglob(exe_name))
+            except OSError:
+                continue
+            for cand in cands:
+                try:
+                    if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                        return str(cand)
+                except OSError:
+                    continue
         return None
 
     if headless:
         shell_names = ("chrome-headless-shell.exe", "chrome-headless-shell") if os.name == "nt" else ("chrome-headless-shell",)
-        for rev_dir in _sorted_rev_dirs("chromium_headless_shell-"):
-            found = _find_exec(rev_dir, shell_names)
-            if found:
-                return found
+        for base_dir in existing_dirs:
+            for rev_dir in _sorted_rev_dirs(base_dir, "chromium_headless_shell-"):
+                found = _find_exec(rev_dir, shell_names)
+                if found:
+                    return found
 
     full_names = ("Google Chrome for Testing", "Chromium", "chrome.exe", "chrome")
-    for rev_dir in _sorted_rev_dirs("chromium-"):
-        found = _find_exec(rev_dir, full_names)
-        if found:
-            return found
+    for base_dir in existing_dirs:
+        for rev_dir in _sorted_rev_dirs(base_dir, "chromium-"):
+            found = _find_exec(rev_dir, full_names)
+            if found:
+                return found
     return None
 
 
@@ -252,12 +274,13 @@ def _build_launch_candidates(
         if item not in candidates:
             candidates.append(item)
 
-    for key in ("GCP_PROBE_CHROME_BINARY", "CHROME_BINARY"):
+    binary_keys = ("GCP_PROBE_CHROME_BINARY",) if channel == "chromium" else ("GCP_PROBE_CHROME_BINARY", "CHROME_BINARY")
+    for key in binary_keys:
         raw = str(env_map.get(key) or "").strip()
         if raw and Path(raw).expanduser().is_file():
             _append({"executable_path": str(Path(raw).expanduser())})
 
-    if system == "Darwin" and channel != "chromium":
+    if system == "Darwin" and channel == "chrome":
         beta_bin = chrome_beta_path or _DARWIN_CHROME_BETA_PATH
         if beta_bin.is_file():
             _append({"channel": "chrome-beta"})
@@ -267,7 +290,7 @@ def _build_launch_candidates(
 
     _append({})
 
-    discovered = _find_installed_playwright_chromium(headless=headless, browsers_dir=browsers_dir)
+    discovered = _find_installed_playwright_chromium(headless=headless, browsers_dir=browsers_dir, env=env_map)
     if discovered:
         _append({"executable_path": discovered})
 
@@ -275,14 +298,32 @@ def _build_launch_candidates(
 
 
 @contextlib.asynccontextmanager
-async def _optional_lease(profile_dir: Path):
+async def _optional_lease(profile_dir: Path, *, enabled: bool = True):
+    if not enabled:
+        yield
+        return
     try:
         from gflow_cli.profile_lease import ProfileLease
     except ImportError:
         yield
         return
 
-    async with ProfileLease(profile_dir):
+    lease = ProfileLease(profile_dir)
+    if hasattr(lease, "try_acquire"):
+        if not lease.try_acquire():
+            try:
+                from gflow_cli.errors import ProfileLockedError
+
+                raise ProfileLockedError(f"profile {profile_dir} is locked")
+            except ImportError:
+                raise RuntimeError(f"profile {profile_dir} is already in use")
+        try:
+            yield
+        finally:
+            lease.release()
+        return
+
+    async with lease:
         yield
 
 
@@ -308,16 +349,38 @@ def _browser_launch_args(is_gflow_profile: bool = False) -> list[str]:
     return args
 
 
-async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
-    from playwright.async_api import async_playwright
+def _browser_ignore_default_args(is_gflow_profile: bool = False) -> list[str]:
+    """Keep unattended headless stability (0700 dir) by default; opt into OS Keychain via FLEET_USE_OS_KEYCHAIN=1."""
+    if is_gflow_profile:
+        return []
+    if os.environ.get("FLEET_USE_OS_KEYCHAIN", "").strip().lower() in ("1", "true", "yes"):
+        return ["--password-store=basic", "--use-mock-keychain"]
+    return []
 
+
+async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     dedicated_dir = Path.home() / ".config" / "ultra-maximizer" / "gcp-profile"
     profile_dir, channel = _resolve_profile_dir()
     if login_mode:
         profile_dir = dedicated_dir
         channel = "chromium"
     is_gflow_profile = (not login_mode) and (profile_dir != dedicated_dir)
-    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    if not login_mode and profile_dir == dedicated_dir:
+        has_dedicated = (
+            (dedicated_dir / ".gcp_authenticated").exists()
+            or (dedicated_dir / "Default" / "Cookies").exists()
+            or (dedicated_dir / "Cookies").exists()
+        )
+        if not has_dedicated:
+            return {
+                "status": "needs_login",
+                "reason": "Google Cloud Console sign-in required; run `ultra gcp-login` once.",
+            }
+
+    from playwright.async_api import async_playwright
+
+    profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     try:
         os.chmod(profile_dir, 0o700)
         if profile_dir.parent.name in ("ultra-maximizer", "fleet-hub"):
@@ -328,7 +391,7 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     account_id = os.environ.get("GCP_BILLING_ACCOUNT_ID", "").strip()
     target_url = (
         f"https://console.cloud.google.com/billing/{account_id}/credits?hl=en"
-        if account_id
+        if account_id and re.fullmatch(r"[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6}", account_id)
         else "https://console.cloud.google.com/billing/credits?hl=en"
     )
 
@@ -339,6 +402,9 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
         "args": _browser_launch_args(is_gflow_profile=is_gflow_profile),
         **_proxy_kwargs(),
     }
+    ignore_defaults = _browser_ignore_default_args(is_gflow_profile=is_gflow_profile)
+    if ignore_defaults:
+        base_launch_kwargs["ignore_default_args"] = ignore_defaults
     busy_result = {
         "status": "busy",
         "reason": (
@@ -348,7 +414,7 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
     }
 
     try:
-        async with _optional_lease(profile_dir):
+        async with _optional_lease(profile_dir, enabled=is_gflow_profile):
             async with async_playwright() as pw:
                 ctx = None
                 last_exc: Exception | None = None
@@ -367,7 +433,7 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
 
                 try:
                     page = await ctx.new_page()
-                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000 if login_mode else 20000)
 
                     deadline = time.monotonic() + (180.0 if login_mode else 14.0)
                     headers: list[str] = []
@@ -375,23 +441,30 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
 
                     while time.monotonic() < deadline:
                         cur_url = page.url.lower()
-                        if not login_mode and ("accounts.google.com" in cur_url or "signin" in cur_url):
-                            return {
-                                "status": "needs_login",
-                                "reason": "Google Cloud Console sign-in required; run `ultra gcp-login` once.",
-                            }
+                        if "accounts.google.com" in cur_url or "signin" in cur_url:
+                            if not login_mode:
+                                return {
+                                    "status": "needs_login",
+                                    "reason": "Google Cloud Console sign-in required; run `ultra gcp-login` once.",
+                                }
+                            await page.wait_for_timeout(500)
+                            continue
 
-                        table_data = await page.evaluate(
-                            """() => {
-                                const headers = Array.from(document.querySelectorAll('th, [role="columnheader"]'))
-                                  .map(el => (el.innerText || '').trim());
-                                const rows = Array.from(document.querySelectorAll('tbody tr, [role="row"]'))
-                                  .map(r => Array.from(r.querySelectorAll('td, [role="cell"], [role="gridcell"]'))
-                                    .map(c => (c.innerText || '').trim()))
-                                  .filter(r => r.length >= 4);
-                                return { headers, rows };
-                            }"""
-                        )
+                        try:
+                            table_data = await page.evaluate(
+                                """() => {
+                                    const headers = Array.from(document.querySelectorAll('th, [role="columnheader"]'))
+                                      .map(el => (el.innerText || '').trim());
+                                    const rows = Array.from(document.querySelectorAll('tbody tr, [role="row"]'))
+                                      .map(r => Array.from(r.querySelectorAll('td, [role="cell"], [role="gridcell"]'))
+                                        .map(c => (c.innerText || '').trim()))
+                                      .filter(r => r.length >= 4);
+                                    return { headers, rows };
+                                }"""
+                            )
+                        except Exception:
+                            await page.wait_for_timeout(500)
+                            continue
                         headers = table_data.get("headers") or []
                         rows = table_data.get("rows") or []
                         if headers and any("$" in cell or "available" in cell.lower() for r in rows for cell in r):
@@ -403,7 +476,15 @@ async def _run_probe(login_mode: bool = False) -> dict[str, Any]:
                             "status": "empty",
                             "reason": "No billing credit rows found (check billing permissions or run `ultra gcp-login`).",
                         }
-                    return parse_gcp_credits_table(headers, rows)
+                    result = parse_gcp_credits_table(headers, rows)
+                    if profile_dir == dedicated_dir:
+                        try:
+                            marker = dedicated_dir / ".gcp_authenticated"
+                            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    return result
                 finally:
                     await ctx.close()
     except Exception as exc:

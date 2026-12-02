@@ -14,7 +14,14 @@ from pathlib import Path
 
 from .approval_md import render_approval_center
 from .bridges import collect_bridge_statuses, run_wakeup_trigger
-from .config import SECRETS_ENV_PATH, detect_ai_hub, load_secrets, save_settings_patch
+from .config import (
+    SECRETS_ENV_PATH,
+    detect_ai_hub,
+    load_secrets,
+    redact_path,
+    redact_text_privacy,
+    save_settings_patch,
+)
 from .daemon import register_delivery, run_daemon, scan_once
 from .db import FleetDB
 from .notifier import send_test_message
@@ -37,18 +44,31 @@ def cmd_status(args: argparse.Namespace) -> int:
     db = FleetDB()
     secrets = load_secrets()
     repos = resolve_repo_map(ai_hub)
-    tasks = db.list_tasks(limit=30)
-    snap = collect_cockpit_snapshot(db, ai_hub, force=True, privacy=True if getattr(args, "privacy", False) else None)
+    is_priv = bool(getattr(args, "privacy", False)) or secrets.fleet_privacy_mode
+    raw_tasks = db.list_tasks(limit=30)
+    if is_priv:
+        tasks = []
+        for t in raw_tasks:
+            item = dict(t)
+            for k in ("worktree_path", "project_repo_path", "source_file"):
+                if item.get(k):
+                    item[k] = redact_path(str(item[k]), privacy=True)
+            for k in ("title", "diff_stat", "verify_output", "raw_markdown", "revision_note"):
+                if item.get(k):
+                    item[k] = redact_text_privacy(str(item[k]), privacy=True)
+            tasks.append(item)
+    else:
+        tasks = raw_tasks
+    snap = collect_cockpit_snapshot(db, ai_hub, force=True, privacy=is_priv)
 
     if getattr(args, "json", False):
         print(json.dumps({"repos": len(repos), "tasks": tasks, **snap}, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"AI-Projects Hub : {ai_hub}")
+    print(f"AI-Projects Hub : {redact_path(str(ai_hub), privacy=is_priv)}")
     print(f"Linked Repos    : {len(repos)}")
     print(f"Triage Engine   : {'Paid Gemini API (' + secrets.gemini_triage_model + ')' if secrets.paid_api_enabled else 'Zero-Token Rules'}")
     print(f"Notifier        : {'Apprise (' + str(len(secrets.all_notify_urls())) + ' channel)' if secrets.notify_enabled else 'Not configured'}")
-    is_priv = bool(getattr(args, "privacy", False)) or secrets.fleet_privacy_mode
     cockpit_urls = [f"http://127.0.0.1:{secrets.fleet_port}"]
     if secrets.fleet_bind_host.lower() not in ("127.0.0.1", "localhost", "::1", "[::1]") and secrets.remote_access_configured:
         if is_priv:
@@ -76,7 +96,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not tasks:
         print("  (none)")
     for t in tasks:
-        print(f"  [{t['status']}] {t['task_id']} | {t['project']} | {t['title']} | wt={t['worktree_path'] or '-'}")
+        title_disp = redact_text_privacy(str(t["title"]), privacy=is_priv)
+        print(f"  [{t['status']}] {t['task_id']} | {t['project']} | {title_disp} | wt={t['worktree_path'] or '-'}")
     return 0
 
 
@@ -408,6 +429,9 @@ def cmd_remote(args: argparse.Namespace) -> int:
     if action == "rotate-token":
         new_token = py_secrets.token_urlsafe(24)
         save_settings_patch({"FLEET_ACCESS_TOKEN": new_token})
+        db = FleetDB()
+        db.bump_session_epoch()
+        db.rotate_csrf_token()
         print(f"Rotated Access Token (saved to {SECRETS_ENV_PATH}): {new_token}")
         print("Previous browser sessions are now invalid.")
         return 0

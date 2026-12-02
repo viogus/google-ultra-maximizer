@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.parse
@@ -117,6 +118,21 @@ def fetch_quota_summary_from_ls(base_url: str, csrf_token: str, timeout: float =
     return _ls_rpc_post(base_url, SUMMARY_RPC_PATH, csrf_token, timeout=timeout)
 
 
+_ISO_FRAC_RE = re.compile(r"(\.\d+)")
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    """Parse ISO-8601 timestamps on Python 3.9+ including Z suffix and arbitrary fractional digits."""
+    s = raw.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    s = _ISO_FRAC_RE.sub(lambda m: (m.group(1) + "000000")[:7], s, count=1)
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def _format_countdown_bilingual(
     reset_iso: str,
     window_kind: str = "",
@@ -129,9 +145,7 @@ def _format_countdown_bilingual(
             return "7天滚动周期（满额）", "Full · 7d rolling window", None, True
         return "未知重置时间", "Unknown reset", None, False
     try:
-        target = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=timezone.utc)
+        target = _parse_iso_utc(reset_iso)
         now = datetime.now(timezone.utc)
         hours = (target - now).total_seconds() / 3600.0
         if hours <= 0:
@@ -461,7 +475,31 @@ def fetch_agy_lens_summary(timeout: float = 3.5) -> dict[str, Any] | None:
         return None
 
 
-def _build_card_windows(pool_snap: dict[str, Any]) -> list[dict[str, Any]]:
+def _refresh_stale_countdown(
+    reset_iso: str,
+    window_kind: str,
+    pct: float,
+    cached_zh: str,
+    cached_en: str,
+    cached_hours: Any,
+    cached_idle: bool,
+    *,
+    live_ok: bool,
+) -> tuple[str, str, Any, bool]:
+    """Recompute cached countdown text dynamically against current wall clock."""
+    if not reset_iso:
+        return cached_zh, cached_en, cached_hours, cached_idle
+    reset_zh, reset_en, hours_left, idle_unstarted = _format_countdown_bilingual(
+        reset_iso,
+        window_kind=window_kind,
+        pct=pct,
+    )
+    if not live_ok and hours_left == 0.0:
+        return "已到重置点（打开 Antigravity 刷新）", "Reset passed (open Antigravity)", 0.0, False
+    return reset_zh, reset_en, hours_left, idle_unstarted
+
+
+def _build_card_windows(pool_snap: dict[str, Any], *, live_ok: bool = True) -> list[dict[str, Any]]:
     w5 = pool_snap.get("window_5h")
     wwk = pool_snap.get("window_weekly")
     if not (isinstance(w5, dict) and isinstance(wwk, dict)):
@@ -469,8 +507,19 @@ def _build_card_windows(pool_snap: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for kind, w in (("5h", w5), ("weekly", wwk)):
         pct = round(float(w.get("remaining_pct") or 0.0), 1)
-        reset_zh = str(w.get("reset_text") or "")
-        reset_en = str(w.get("reset_text_en") or reset_zh)
+        cached_zh = str(w.get("reset_text") or "")
+        cached_en = str(w.get("reset_text_en") or cached_zh)
+        reset_iso = str(w.get("reset_time") or "")
+        reset_zh, reset_en, hours_left, idle_unstarted = _refresh_stale_countdown(
+            reset_iso,
+            kind,
+            pct,
+            cached_zh,
+            cached_en,
+            w.get("hours_left"),
+            bool(w.get("idle_unstarted")),
+            live_ok=live_ok,
+        )
         out.append(
             {
                 "kind": kind,
@@ -479,8 +528,8 @@ def _build_card_windows(pool_snap: dict[str, Any]) -> list[dict[str, Any]]:
                 "pct": pct,
                 "reset": reset_zh,
                 "reset_en": reset_en,
-                "hours_left": w.get("hours_left"),
-                "idle_unstarted": bool(w.get("idle_unstarted")),
+                "hours_left": hours_left,
+                "idle_unstarted": idle_unstarted,
             }
         )
     return out
@@ -555,8 +604,9 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
     tier = snap.get("tier") or snap.get("plan_name") or "Antigravity"
     email_disp = mask_email(str(snap.get("email") or ""), privacy=privacy)
     ver_disp = f" v{snap['ls_version']}" if snap.get("ls_version") else ""
-    source_badge = f"🟢 官方直连{ver_disp}" if live_ok else f"🟡 会话快照 ({snap.get('fetched_at', '')})"
-    source_badge_en = f"🟢 Live LS RPC{ver_disp}" if live_ok else f"🟡 Snapshot ({snap.get('fetched_at', '')})"
+    fetched_short = str(snap.get("fetched_at") or "")[:16]
+    source_badge = f"🟢 官方直连{ver_disp}" if live_ok else f"🟡 离线快照 ({fetched_short}) · 需打开 Antigravity"
+    source_badge_en = f"🟢 Live LS RPC{ver_disp}" if live_ok else f"🟡 Offline Snapshot ({fetched_short}) · Open Antigravity"
     lens_tail = ""
     lens_tail_en = ""
     if lens_stats and lens_stats.get("d7_usd", 0) > 0:
@@ -567,21 +617,35 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
     gw = snap.get("gemini_weekly")
     gem_is_5h = False
     if isinstance(gw, dict):
-        gw_windows = _build_card_windows(gw)
+        gw_windows = _build_card_windows(gw, live_ok=live_ok)
         fams_txt = ", ".join(gw.get("families", [])[:3])
         if gw_windows:
-            w5 = gw["window_5h"]
-            wwk = gw["window_weekly"]
-            rem5 = float(w5["remaining_pct"])
-            remw = float(wwk["remaining_pct"])
+            w5_card, wwk_card = gw_windows[0], gw_windows[1]
+            gw_meta = dict(gw)
+            gw_meta["window_5h"] = {
+                **(gw.get("window_5h") if isinstance(gw.get("window_5h"), dict) else {}),
+                "reset_text": w5_card["reset"],
+                "reset_text_en": w5_card["reset_en"],
+                "hours_left": w5_card["hours_left"],
+                "idle_unstarted": w5_card["idle_unstarted"],
+            }
+            gw_meta["window_weekly"] = {
+                **(gw.get("window_weekly") if isinstance(gw.get("window_weekly"), dict) else {}),
+                "reset_text": wwk_card["reset"],
+                "reset_text_en": wwk_card["reset_en"],
+                "hours_left": wwk_card["hours_left"],
+                "idle_unstarted": wwk_card["idle_unstarted"],
+            }
+            rem5 = float(w5_card["pct"])
+            remw = float(wwk_card["pct"])
             eff_rem = min(rem5, remw)
             gem_is_5h = True
             kicker_base_zh = f"{fams_txt}{lens_tail}" if fams_txt else lens_tail.lstrip(" ·")
             kicker_base_en = f"{fams_txt}{lens_tail_en}" if fams_txt else lens_tail_en.lstrip(" ·")
             kicker_zh = " · ".join(p for p in (kicker_base_zh, email_disp) if p)
             kicker_en = " · ".join(p for p in (kicker_base_en, email_disp) if p)
-            detail_zh = f"5h: {w5['reset_text']} · 周: {wwk['reset_text']}" + (f" · {kicker_zh}" if kicker_zh else "")
-            detail_en = f"5h: {w5['reset_text_en']} · Wk: {wwk['reset_text_en']}" + (f" · {kicker_en}" if kicker_en else "")
+            detail_zh = f"5h: {w5_card['reset']} · 周: {wwk_card['reset']}" + (f" · {kicker_zh}" if kicker_zh else "")
+            detail_en = f"5h: {w5_card['reset_en']} · Wk: {wwk_card['reset_en']}" + (f" · {kicker_en}" if kicker_en else "")
             cards.append(
                 {
                     "pool": "agy_gemini_weekly",
@@ -600,7 +664,7 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                     "pct_5h": rem5,
                     "pct_weekly": remw,
                     "windows": gw_windows,
-                    "meta": gw,
+                    "meta": gw_meta,
                 }
             )
         else:
@@ -610,7 +674,18 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                 or (isinstance(gw.get("hours_left"), (int, float)) and float(gw["hours_left"]) <= 8.5)
             )
             tone = "warn" if rem < 20.0 else ("live" if live_ok else "stale")
-            reset_en = f"{gw['hours_left']:.1f}h reset" if isinstance(gw.get("hours_left"), (int, float)) else str(gw.get("reset_text") or "")
+            reset_zh, reset_en_txt, hours_dyn, _ = _refresh_stale_countdown(
+                str(gw.get("reset_time") or ""),
+                "5h" if gem_is_5h else "weekly",
+                rem,
+                str(gw.get("reset_text") or ""),
+                str(gw.get("reset_text_en") or ""),
+                gw.get("hours_left"),
+                False,
+                live_ok=live_ok,
+            )
+            reset_en = f"{hours_dyn:.1f}h reset" if isinstance(hours_dyn, (int, float)) and hours_dyn > 0 else (reset_en_txt or "rolling reset")
+            gw_meta = {**gw, "reset_text": reset_zh, "reset_text_en": reset_en, "hours_left": hours_dyn}
             gw_title = f"Antigravity · Gemini 4 5h 滚动主池 ({tier})" if gem_is_5h else f"Antigravity · Gemini 4 周池 ({tier})"
             gw_title_en = f"Antigravity · Gemini 4 5h Rolling ({tier})" if gem_is_5h else f"Antigravity · Gemini 4 Weekly ({tier})"
             cards.append(
@@ -623,29 +698,43 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                     "badge_tone": tone,
                     "primary": f"剩余 {rem:.1f}%",
                     "primary_en": f"{rem:.1f}% left",
-                    "detail": f"{gw['reset_text']} · {fams_txt}{lens_tail}"
+                    "detail": f"{reset_zh} · {fams_txt}{lens_tail}"
                     + (f" · {email_disp}" if email_disp else ""),
                     "detail_en": f"{reset_en} · {fams_txt}{lens_tail_en}"
                     + (f" · {email_disp}" if email_disp else ""),
                     "pct": rem,
-                    "meta": gw,
+                    "meta": gw_meta,
                 }
             )
 
     c5 = snap.get("claude_rolling_5h")
     if isinstance(c5, dict):
-        c5_windows = _build_card_windows(c5)
+        c5_windows = _build_card_windows(c5, live_ok=live_ok)
         fams5_txt = ", ".join(c5.get("families", [])[:3])
         if c5_windows:
-            w5 = c5["window_5h"]
-            wwk = c5["window_weekly"]
-            rem5 = float(w5["remaining_pct"])
-            remw = float(wwk["remaining_pct"])
+            w5_card, wwk_card = c5_windows[0], c5_windows[1]
+            c5_meta = dict(c5)
+            c5_meta["window_5h"] = {
+                **(c5.get("window_5h") if isinstance(c5.get("window_5h"), dict) else {}),
+                "reset_text": w5_card["reset"],
+                "reset_text_en": w5_card["reset_en"],
+                "hours_left": w5_card["hours_left"],
+                "idle_unstarted": w5_card["idle_unstarted"],
+            }
+            c5_meta["window_weekly"] = {
+                **(c5.get("window_weekly") if isinstance(c5.get("window_weekly"), dict) else {}),
+                "reset_text": wwk_card["reset"],
+                "reset_text_en": wwk_card["reset_en"],
+                "hours_left": wwk_card["hours_left"],
+                "idle_unstarted": wwk_card["idle_unstarted"],
+            }
+            rem5 = float(w5_card["pct"])
+            remw = float(wwk_card["pct"])
             eff_rem = min(rem5, remw)
             kicker_zh = " · ".join(p for p in (fams5_txt, "独立 5h + 1周滚动双池，与 Gemini 互不占用") if p)
             kicker_en = " · ".join(p for p in (fams5_txt, "Independent 5h + 7d rolling pools") if p)
-            detail_prefix = f"5h: {w5['reset_text']} · 周: {wwk['reset_text']}"
-            detail_prefix_en = f"5h: {w5['reset_text_en']} · Wk: {wwk['reset_text_en']}"
+            detail_prefix = f"5h: {w5_card['reset']} · 周: {wwk_card['reset']}"
+            detail_prefix_en = f"5h: {w5_card['reset_en']} · Wk: {wwk_card['reset_en']}"
             cards.append(
                 {
                     "pool": "agy_claude_5h",
@@ -668,12 +757,23 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                     "pct_5h": rem5,
                     "pct_weekly": remw,
                     "windows": c5_windows,
-                    "meta": c5,
+                    "meta": c5_meta,
                 }
             )
         else:
             rem5 = float(c5["remaining_pct"])
-            reset5_en = f"{c5['hours_left']:.1f}h reset" if isinstance(c5.get("hours_left"), (int, float)) else str(c5.get("reset_text") or "")
+            reset5_zh, reset5_en_txt, hours5_dyn, _ = _refresh_stale_countdown(
+                str(c5.get("reset_time") or ""),
+                "5h",
+                rem5,
+                str(c5.get("reset_text") or ""),
+                str(c5.get("reset_text_en") or ""),
+                c5.get("hours_left"),
+                False,
+                live_ok=live_ok,
+            )
+            reset5_en = f"{hours5_dyn:.1f}h reset" if isinstance(hours5_dyn, (int, float)) and hours5_dyn > 0 else (reset5_en_txt or "5h rolling reset")
+            c5_meta = {**c5, "reset_text": reset5_zh, "reset_text_en": reset5_en, "hours_left": hours5_dyn}
             c5_note_zh = "（独立第二 5h 滚动池，与 Gemini 互不占用）" if gem_is_5h else "（独立滚动，不占 Gemini 周池）"
             c5_note_en = "(independent 2nd 5h rolling pool)" if gem_is_5h else "(independent 5h clock)"
             cards.append(
@@ -686,10 +786,10 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                     "badge_tone": "warn" if rem5 < 25.0 else ("live" if live_ok else "stale"),
                     "primary": f"剩余 {rem5:.1f}%",
                     "primary_en": f"{rem5:.1f}% left",
-                    "detail": f"{c5['reset_text']} · {fams5_txt}{c5_note_zh}",
+                    "detail": f"{reset5_zh} · {fams5_txt}{c5_note_zh}",
                     "detail_en": f"{reset5_en} · {fams5_txt} {c5_note_en}",
                     "pct": rem5,
-                    "meta": c5,
+                    "meta": c5_meta,
                 }
             )
 

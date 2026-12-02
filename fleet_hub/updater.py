@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,10 @@ from .db import FleetDB, now_iso
 from .service_manager import SYSTEMD_UNIT_NAME, _detect_macos_plist, manage_service
 
 UPDATE_TTL_SEC = 6 * 3600
+MAX_GITHUB_JSON_BYTES = 2 * 1024 * 1024
 _SEMVER_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
 def _safe_github_url(url: str, fallback: str) -> str:
@@ -65,12 +68,14 @@ def _build_opener(secrets: RuntimeSecrets) -> urllib.request.OpenerDirector:
 def _git_env(secrets: RuntimeSecrets) -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    explicit = bool(secrets.fleet_proxy)
     proxy = _proxy_url(secrets)
     if proxy:
-        env.setdefault("HTTP_PROXY", proxy)
-        env.setdefault("HTTPS_PROXY", proxy)
-        env.setdefault("http_proxy", proxy)
-        env.setdefault("https_proxy", proxy)
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            if explicit:
+                env[k] = proxy
+            else:
+                env.setdefault(k, proxy)
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
     env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env
@@ -89,14 +94,29 @@ def _github_get_json(url: str, secrets: RuntimeSecrets, timeout: float = 15.0) -
     opener = _build_opener(secrets)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read()
+            raw = resp.read(MAX_GITHUB_JSON_BYTES + 1)
+            if len(raw) > MAX_GITHUB_JSON_BYTES:
+                return 0, None
             if "gzip" in str(resp.headers.get("Content-Encoding") or "").lower():
-                raw = gzip.decompress(raw)
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                decomp = dec.decompress(raw, MAX_GITHUB_JSON_BYTES + 1)
+                if len(decomp) > MAX_GITHUB_JSON_BYTES or dec.unconsumed_tail:
+                    return 0, None
+                raw = decomp
             data = json.loads(raw.decode("utf-8", errors="replace"))
         return resp.status, (data if isinstance(data, dict) else None)
     except urllib.error.HTTPError as err:
         return int(err.code), None
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, gzip.BadGzipFile, json.JSONDecodeError):
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        EOFError,
+        zlib.error,
+        gzip.BadGzipFile,
+        json.JSONDecodeError,
+    ):
         return 0, None
 
 
@@ -213,16 +233,14 @@ def check_for_updates(
         )
         return refreshed
 
-    rel_status, rel_data = _github_get_json(f"https://api.github.com/repos/{repo_slug}/releases/latest", secrets)
-    com_status, com_data = _github_get_json(f"https://api.github.com/repos/{repo_slug}/branches/main", secrets)
-
-    if rel_status == 0 and com_status == 0:
+    def _degraded_update_result(err_code: str) -> dict[str, Any]:
         if cached is not None and cached.get("repository") == repo_slug:
             stale_copy = dict(cached)
             stale_copy.update(
                 {
                     "ok": True,
                     "stale": True,
+                    "error": err_code,
                     "branch": local["branch"],
                     "dirty": local["dirty"],
                     "can_auto_update": can_auto,
@@ -234,7 +252,7 @@ def check_for_updates(
         return {
             "ok": False,
             "stale": False,
-            "error": "network_unreachable",
+            "error": err_code,
             "repository": repo_slug,
             "update_available": False,
             "channel": "offline",
@@ -248,6 +266,13 @@ def check_for_updates(
             "block_reason_en": block_en,
             "checked_at": now_iso(),
         }
+
+    rel_status, rel_data = _github_get_json(f"https://api.github.com/repos/{repo_slug}/releases/latest", secrets)
+    com_status, com_data = _github_get_json(f"https://api.github.com/repos/{repo_slug}/branches/main", secrets)
+
+    if rel_status != 200 and com_status != 200:
+        err_code = "network_unreachable" if (rel_status == 0 and com_status == 0) else f"github_http_{com_status or rel_status}"
+        return _degraded_update_result(err_code)
 
     release_tag = ""
     release_name = ""
@@ -268,16 +293,20 @@ def check_for_updates(
             if isinstance(com_data.get("commit"), dict) and "sha" in com_data["commit"]
             else com_data
         )
-        remote_sha = str(branch_commit.get("sha") or "").strip()
+        cand_sha = str(branch_commit.get("sha") or "").strip()
+        remote_sha = cand_sha if _SHA40_RE.fullmatch(cand_sha) else ""
         commit_obj = branch_commit.get("commit") if isinstance(branch_commit.get("commit"), dict) else {}
         commit_message = _first_summary_line(str(commit_obj.get("message") or ""))
         commit_url = _safe_github_url(str(branch_commit.get("html_url") or ""), "")
 
     release_newer = bool(release_tag and parse_semver(release_tag) > parse_semver(local["version"]))
+    if com_status != 200 and not release_newer:
+        err_code = "network_unreachable" if com_status == 0 else f"github_http_{com_status}"
+        return _degraded_update_result(err_code)
 
     commit_behind = False
     behind_count = 0
-    if remote_sha and local["is_git"] and local["sha"] and remote_sha != local["sha"]:
+    if remote_sha and _SHA40_RE.fullmatch(remote_sha) and local["is_git"] and local["sha"] and remote_sha != local["sha"]:
         is_ancestor = False
         try:
             anc = _run_git(repo_root, ["merge-base", "--is-ancestor", remote_sha, "HEAD"], timeout=5.0)

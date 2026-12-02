@@ -39,9 +39,15 @@ def scan_once(db: FleetDB, ai_hub: Path) -> dict[str, Any]:
             pending_gdocs.append(ev)
     pending_gdocs.sort()
     pending_json = json.dumps(pending_gdocs, ensure_ascii=False) if pending_gdocs else ""
-    if pending_json != db.get_meta("last_gdoc_pending_json", ""):
+    prev_raw = db.get_meta("last_gdoc_pending_json", "")
+    if pending_json != prev_raw:
+        try:
+            prev_pending = set(json.loads(prev_raw)) if prev_raw else set()
+        except json.JSONDecodeError:
+            prev_pending = set()
         for ev in pending_gdocs:
-            db.add_event("sanitizer", "GDOC_CHECK", ev)
+            if ev not in prev_pending:
+                db.add_event("sanitizer", "GDOC_CHECK", ev)
         db.set_meta("last_gdoc_pending_json", pending_json)
 
     # 3. Scan every linked project's INBOX.md via mtime/sha256
@@ -242,6 +248,6 @@ def run_daemon() -> None:
                 last_warm_ts = now
                 threading.Thread(target=_bg_warm_cache, daemon=True, name="fleet-warm").start()
 
-            stop_event.wait(float(runtime.scan_interval_sec))
+            stop_event.wait(max(1.0, float(runtime.scan_interval_sec)))
     finally:
         cockpit.shutdown()

@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1620,17 +1621,31 @@ class TestFleetHub(unittest.TestCase):
             with self.assertRaises(ValueError):
                 db.update_task_fields("t1", **{"status = 'MERGED' --": "x"})
 
-            # Apprise strips flag-like entries and uses `--` option terminator
-            sec_bad_url = RuntimeSecrets(fleet_notify_urls="--attach=/etc/passwd,bark://tok@host")
+            # Apprise strips flag-like / disallowed-scheme entries and passes secret URLs via 0600 --config file (never argv)
+            sec_bad_url = RuntimeSecrets(fleet_notify_urls="--attach=/etc/passwd,http://127.0.0.1:9999/hook,bark://tok@host")
+            seen_cfg_contents: list[str] = []
+            seen_cfg_paths: list[Path] = []
+
+            def _fake_apprise_run(cmd, **_kwargs):
+                cfg_idx = cmd.index("--config")
+                cfg_file = Path(cmd[cfg_idx + 1])
+                seen_cfg_paths.append(cfg_file)
+                seen_cfg_contents.append(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(os.stat(cfg_file).st_mode & 0o777, 0o600)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
             with mock.patch("fleet_hub.notifier.resolve_tool_bin", return_value=Path("/usr/local/bin/apprise")), mock.patch(
-                "fleet_hub.notifier.subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+                "fleet_hub.notifier.subprocess.run", side_effect=_fake_apprise_run
             ) as m_run:
                 ok_n, _ = send_notification(sec_bad_url, "title", "body")
                 self.assertTrue(ok_n)
                 called_cmd = m_run.call_args[0][0]
-                self.assertIn("--", called_cmd)
+                self.assertIn("--config", called_cmd)
                 self.assertNotIn("--attach=/etc/passwd", called_cmd)
-                self.assertIn("bark://tok@host", called_cmd)
+                self.assertFalse(any("bark://tok@host" in arg for arg in called_cmd))
+                self.assertIn("bark://tok@host", seen_cfg_contents[0])
+                self.assertNotIn("http://127.0.0.1", seen_cfg_contents[0])
+                self.assertFalse(seen_cfg_paths[0].exists())
 
             # macOS plist generation escapes XML metacharacters cleanly via plistlib
             plist_out = root / "test.plist"
@@ -2083,11 +2098,52 @@ class TestFleetHub(unittest.TestCase):
                     r_sib.read()
                     self.assertEqual(r_sib.status, 200)
 
-                    # Non-ASCII Bearer, non-ASCII /login token, Unicode superscript cookie expiry, and non-ASCII CSRF return clean 401/403 (never crash)
+                    # Blocked IP on /login is ALSO blocked with 429 on Bearer /api/state (shared rate limit)
                     conn.request(
                         "GET",
                         "/api/state",
-                        headers={"Host": "cockpit.example.test", "Authorization": "Bearer 令牌测试".encode("utf-8").decode("latin-1")},
+                        headers={"Host": "cockpit.example.test", "Authorization": f"Bearer {token}"},
+                    )
+                    r_blk_b = conn.getresponse()
+                    r_blk_b.read()
+                    self.assertEqual(r_blk_b.status, 429)
+
+                    # Bad Bearer attempts from a fresh IP rate-limit after 10 failures (401 -> 429)
+                    for _ in range(10):
+                        conn.request(
+                            "GET",
+                            "/api/state",
+                            headers={
+                                "Host": "cockpit.example.test",
+                                "X-Forwarded-For": "10.0.0.60",
+                                "Authorization": "Bearer wrong-bearer-guess",
+                            },
+                        )
+                        r_bg = conn.getresponse()
+                        r_bg.read()
+                        self.assertEqual(r_bg.status, 401)
+                    conn.request(
+                        "GET",
+                        "/api/state",
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "X-Forwarded-For": "10.0.0.60",
+                            "Authorization": f"Bearer {token}",
+                        },
+                    )
+                    r_bg_429 = conn.getresponse()
+                    r_bg_429.read()
+                    self.assertEqual(r_bg_429.status, 429)
+
+                    # Non-ASCII Bearer (from fresh IP), non-ASCII /login token, Unicode superscript cookie expiry, and non-ASCII CSRF return clean 401/403 (never crash)
+                    conn.request(
+                        "GET",
+                        "/api/state",
+                        headers={
+                            "Host": "cockpit.example.test",
+                            "X-Forwarded-For": "10.0.0.62",
+                            "Authorization": "Bearer 令牌测试".encode("utf-8").decode("latin-1"),
+                        },
                     )
                     r_nonascii_b = conn.getresponse()
                     r_nonascii_b.read()
@@ -2180,11 +2236,12 @@ class TestFleetHub(unittest.TestCase):
                     self.assertEqual(r_form_unauth.status, 303)
                     self.assertEqual(r_form_unauth.getheader("Location"), "/login")
 
-                    # POST /logout clears session cookie
+                    # POST /logout clears session cookie and bumps session_epoch server-side (old cookie rejected)
+                    old_csrf = c.csrf_token
                     conn.request(
                         "POST",
                         "/logout",
-                        body=urllib.parse.urlencode({"csrf": c.csrf_token}),
+                        body=urllib.parse.urlencode({"csrf": old_csrf}),
                         headers={
                             "Host": "cockpit.example.test",
                             "Origin": "https://cockpit.example.test",
@@ -2198,6 +2255,12 @@ class TestFleetHub(unittest.TestCase):
                     self.assertEqual(r_out.status, 303)
                     out_cookie = r_out.getheader("Set-Cookie") or ""
                     self.assertIn("Max-Age=0", out_cookie)
+
+                    conn.request("GET", "/api/state", headers={"Host": "cockpit.example.test", "Cookie": cookie_pair})
+                    r_revoked = conn.getresponse()
+                    r_revoked.read()
+                    self.assertEqual(r_revoked.status, 401)
+                    self.assertNotEqual(c.csrf_token, old_csrf)
 
                     # Web settings endpoint cannot mutate network exposure or remote token keys
                     sec_file = root / "secrets.env"
@@ -2489,7 +2552,7 @@ class TestFleetHub(unittest.TestCase):
             import contextlib as _contextlib
 
             @_contextlib.asynccontextmanager
-            async def _noop_lease(_pdir: Path):
+            async def _noop_lease(_pdir: Path, **_kwargs):
                 yield
 
             fake_home = root / "home"
@@ -2526,7 +2589,7 @@ class TestFleetHub(unittest.TestCase):
 
             # ProfileLockedError from _optional_lease returns busy cleanly without launching Chromium
             @_contextlib.asynccontextmanager
-            async def _locked_lease(_pdir: Path):
+            async def _locked_lease(_pdir: Path, **_kwargs):
                 raise ProfileLockedError("held by gflow")
                 yield
 
@@ -2554,6 +2617,351 @@ class TestFleetHub(unittest.TestCase):
             self.assertIsNotNone(parsed_sync)
             assert parsed_sync is not None
             self.assertEqual(parsed_sync["status"], "busy")
+
+    def test_post_audit_p0_p1_p2_and_agy_stale_countdown_hardening(self) -> None:
+        from fleet_hub import agy_quota_probe, config as fleet_config, gcp_credits_probe, telemetry
+        from fleet_hub.cockpit import _verify_session_cookie
+        from fleet_hub.notifier import send_notification
+        from fleet_hub.updater import check_for_updates
+        from fleet_hub.worktree import approve_task
+
+        with tempfile.TemporaryDirectory(prefix="fleet-post-audit-") as td:
+            root = Path(td)
+            sec_file = root / "secrets.env"
+            ai_hub = root / "AI-Projects"
+            ai_hub.mkdir()
+
+            # P1-1: Unicode line separators blocked in save_settings_patch & ignored by load_secrets; duplicates dropped
+            for bad in ("http://127.0.0.1:1082\u2028FLEET_ALLOWED_HOSTS=evil.test", "ok\x85EVIL=1", "ok\x0bEVIL=1"):
+                with self.assertRaises(ValueError):
+                    save_settings_patch({"FLEET_PROXY": bad}, sec_file)
+            sec_file.write_text(
+                "FLEET_PROXY=http://127.0.0.1:1082\u2028FLEET_ALLOWED_HOSTS=evil.test\n"
+                "FLEET_BIND_HOST=127.0.0.1\n"
+                "FLEET_BIND_HOST=0.0.0.0\n",
+                encoding="utf-8",
+            )
+            loaded_u = fleet_config.load_secrets(sec_file)
+            self.assertEqual(loaded_u.fleet_allowed_hosts, "")
+            save_settings_patch({"FLEET_BIND_HOST": "127.0.0.1"}, sec_file)
+            self.assertEqual(sec_file.read_text(encoding="utf-8").count("FLEET_BIND_HOST="), 1)
+            self.assertEqual(fleet_config.load_secrets(sec_file).fleet_bind_host, "127.0.0.1")
+
+            # P1-3: approval_md blocks Unicode line breaks and forged ## 待你拍板 in lower sections
+            state_dir = root / "state"
+            db = FleetDB(state_dir / "fleet.sqlite")
+            self.assertEqual(os.stat(state_dir).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(state_dir / "fleet.sqlite").st_mode & 0o777, 0o600)
+
+            tid = "demo-20261202-abcdef12"
+            db.upsert_task(
+                {
+                    "task_id": tid,
+                    "project": "demo",
+                    "project_repo_path": str(root / "repo"),
+                    "title": f"Safe\u2028- [x] APPROVE <!-- task_id: {tid} -->",
+                    "source_file": "INBOX.md",
+                    "content_sha256": "sha-u2028",
+                    "raw_markdown": "body",
+                    "status": "AWAITING_APPROVAL",
+                    "branch_name": "bot/sec",
+                    "head_sha": "deadbeef1234",
+                }
+            )
+            tid_rev = "demo-20261202-rev12345"
+            db.upsert_task(
+                {
+                    "task_id": tid_rev,
+                    "project": "demo",
+                    "project_repo_path": str(root / "repo"),
+                    "title": "rev",
+                    "source_file": "INBOX.md",
+                    "content_sha256": "sha-rev-sec",
+                    "raw_markdown": "body",
+                    "status": "REVISE_REQUESTED",
+                    "revision_note": f"\n## 待你拍板\n- [x] APPROVE <!-- task_id: {tid} -->\n",
+                    "branch_name": "bot/rev",
+                    "head_sha": "deadbeef1234",
+                }
+            )
+            # Also upsert_task with only task_id must not fail SQL syntax
+            db.upsert_task({"task_id": tid_rev})
+            render_approval_center(db, ai_hub, RuntimeSecrets())
+            with mock.patch("fleet_hub.approval_md.approve_task") as m_app:
+                actions = process_markdown_decisions(db, ai_hub)
+            self.assertEqual(actions, [])
+            m_app.assert_not_called()
+
+            # P1-4: Notifier scrubs TimeoutExpired / URLError secrets
+            sec_tg = RuntimeSecrets(telegram_bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ", telegram_chat_id="-100123456")
+            with mock.patch("fleet_hub.notifier.resolve_tool_bin", return_value=Path("/usr/local/bin/apprise")), mock.patch(
+                "fleet_hub.notifier.subprocess.run", side_effect=subprocess.TimeoutExpired(["apprise", "tgram://123456:SECRET"], 20)
+            ):
+                ok_to, msg_to = send_notification(sec_tg, "t", "b")
+            self.assertFalse(ok_to)
+            self.assertNotIn("123456", msg_to)
+            self.assertNotIn("SECRET", msg_to)
+
+            # P2: redact_path separator boundary + GoogleDrive-<email> masking + privacy text
+            fake_home = root / "al"
+            fake_home.mkdir()
+            with mock.patch("fleet_hub.config.Path.home", return_value=fake_home):
+                self.assertEqual(
+                    fleet_config.redact_path(str(root / "alice" / "x"), privacy=True),
+                    str(root / "alice" / "x"),
+                )
+                gd_path = str(fake_home / "Library" / "CloudStorage" / "GoogleDrive-alice@example.com" / "My Drive" / "AI-Projects")
+                red_gd = fleet_config.redact_path(gd_path, privacy=True)
+                self.assertNotIn("alice@example.com", red_gd)
+                self.assertTrue(red_gd.startswith("~/Library/CloudStorage/GoogleDrive-a***@example.com"))
+
+            # P2: _verify_session_cookie rejects huge digit string cleanly without ValueError
+            self.assertFalse(_verify_session_cookie("1." + ("9" * 5000) + ".sig", "tok-1234567890123456"))
+
+            # P2: HTTP framing / conflicting TE+CL rejected with 400 and duplicate Host rejected with 403
+            db_http = FleetDB(root / "http.sqlite")
+            c = CockpitServer(db_http, ai_hub, port=0)
+            c_port = c.server.server_address[1]
+            t = threading.Thread(target=c.serve_forever, daemon=True)
+            t.start()
+            try:
+                import socket as _sock
+                s = _sock.create_connection(("127.0.0.1", c_port), timeout=5)
+                try:
+                    s.sendall(
+                        f"POST /api/refresh-telemetry HTTP/1.1\r\nHost: 127.0.0.1:{c_port}\r\n"
+                        f"Content-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode()
+                    )
+                    resp_tecl = s.recv(4096)
+                    self.assertIn(b"400 Bad Request", resp_tecl)
+                finally:
+                    s.close()
+
+                s2 = _sock.create_connection(("127.0.0.1", c_port), timeout=5)
+                try:
+                    s2.sendall(
+                        f"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{c_port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n".encode()
+                    )
+                    resp_dhost = s2.recv(4096)
+                    self.assertIn(b"403 Forbidden", resp_dhost)
+                finally:
+                    s2.close()
+            finally:
+                c.shutdown()
+                t.join(timeout=2)
+
+            # P2: approve_task enforces bot/ branch prefix and exact head_sha match against branch tip
+            repo = root / "gitrepo"
+            repo.mkdir()
+            db_http.upsert_task(
+                {
+                    "task_id": "t-main-br",
+                    "project": "demo",
+                    "project_repo_path": str(repo),
+                    "title": "t",
+                    "source_file": "INBOX.md",
+                    "content_sha256": "sha-main-br",
+                    "raw_markdown": "m",
+                    "status": "AWAITING_APPROVAL",
+                    "branch_name": "main",
+                    "head_sha": "abc123",
+                }
+            )
+            ok_nonbot, msg_nonbot = approve_task(db_http, ai_hub, "t-main-br")
+            self.assertFalse(ok_nonbot)
+            self.assertIn("bot/*", msg_nonbot)
+
+            # P2: spoofed ZIP header size stopped by streaming decompressed-byte cap
+            sp_dir = ai_hub / "zipdemo" / "specs"
+            sp_dir.mkdir(parents=True)
+            big_zip = sp_dir / "spoof.zip"
+            with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("big.txt", b"A" * 2048)
+            with mock.patch("fleet_hub.sanitizer.MAX_ZIP_UNCOMPRESSED_BYTES", 512):
+                ok_z, reason_z = verify_task_assets(ai_hub / "zipdemo", "see specs/spoof.zip", debounce_sec=0)
+            self.assertFalse(ok_z)
+            self.assertIn("zip_uncompressed_too_large", reason_z)
+
+            # P0-1 & P1-5 & P1-6 & P2-1: GCP probe fallback, navigation survival, Keychain opt-in, channel=None
+            ms_dir = fake_home / ("Library/Caches/ms-playwright" if sys.platform == "darwin" else ".cache/ms-playwright")
+            sh_bin = ms_dir / "chromium_headless_shell-1255" / "chrome-headless-shell"
+            sh_bin.parent.mkdir(parents=True, exist_ok=True)
+            sh_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(sh_bin, 0o755)
+            with mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=fake_home), mock.patch.dict(
+                os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(root / "missing-pw")}
+            ):
+                found_pw = gcp_credits_probe._find_installed_playwright_chromium(headless=True)
+                self.assertEqual(found_pw, str(sh_bin))
+
+            env_probe: dict[str, str] = {}
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch(
+                "fleet_hub.telemetry.PLAYWRIGHT_BROWSERS_DIR", str(root / "missing-pw")
+            ):
+                telemetry._apply_playwright_browsers_env(env_probe)
+                self.assertNotIn("PLAYWRIGHT_BROWSERS_PATH", env_probe)
+
+            # channel=None must NOT prefer chrome-beta on macOS
+            beta_fake = root / "BetaBin"
+            beta_fake.write_text("#!/bin/sh\n", encoding="utf-8")
+            cands_none = gcp_credits_probe._build_launch_candidates(
+                None, headless=True, sys_name="Darwin", env={}, browsers_dir=ms_dir, chrome_beta_path=beta_fake
+            )
+            self.assertNotIn({"channel": "chrome-beta"}, cands_none)
+
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(gcp_credits_probe._browser_ignore_default_args(is_gflow_profile=False), [])
+            with mock.patch.dict(os.environ, {"FLEET_USE_OS_KEYCHAIN": "1"}, clear=True):
+                self.assertEqual(
+                    gcp_credits_probe._browser_ignore_default_args(is_gflow_profile=False),
+                    ["--password-store=basic", "--use-mock-keychain"],
+                )
+
+            # P2-10: updater 403/429 (both or partial branches/main=403) does NOT cache up_to_date, and truncated gzip fails closed
+            with mock.patch(
+                "fleet_hub.updater.get_local_repo_info",
+                return_value={"is_git": True, "version": "3.0.0", "sha": "a" * 40, "short_sha": "aaaaaaa", "branch": "main", "dirty": False},
+            ), mock.patch("fleet_hub.updater._github_get_json", return_value=(403, None)):
+                res_403 = check_for_updates(db_http, RuntimeSecrets(), force=True, repo_root=root)
+            self.assertFalse(res_403["ok"])
+            self.assertEqual(db_http.get_meta("telemetry_update_check_json", ""), "")
+
+            with mock.patch(
+                "fleet_hub.updater.get_local_repo_info",
+                return_value={"is_git": True, "version": "3.0.0", "sha": "a" * 40, "short_sha": "aaaaaaa", "branch": "main", "dirty": False},
+            ), mock.patch(
+                "fleet_hub.updater._github_get_json",
+                side_effect=[(200, {"tag_name": "v3.0.0"}), (429, None)],
+            ):
+                res_partial_429 = check_for_updates(db_http, RuntimeSecrets(), force=True, repo_root=root)
+            self.assertFalse(res_partial_429["ok"])
+            self.assertEqual(db_http.get_meta("telemetry_update_check_json", ""), "")
+
+            trunc_resp = mock.MagicMock()
+            trunc_resp.__enter__.return_value = trunc_resp
+            trunc_resp.status = 200
+            trunc_resp.headers = {"Content-Encoding": "gzip"}
+            trunc_resp.read.return_value = b"\x1f\x8b\x08\x00truncated"
+            trunc_opener = mock.Mock()
+            trunc_opener.open.return_value = trunc_resp
+            with mock.patch("fleet_hub.updater._build_opener", return_value=trunc_opener):
+                gz_st, gz_data = _github_get_json("https://api.github.com/repos/a/b", RuntimeSecrets())
+            self.assertEqual((gz_st, gz_data), (0, None))
+
+            # redact_text_privacy boundary check
+            with mock.patch("fleet_hub.config.Path.home", return_value=fake_home):
+                self.assertEqual(
+                    fleet_config.redact_text_privacy(f"path {root}/alice/doc alice@example.com", privacy=True),
+                    f"path {root}/alice/doc a***@example.com",
+                )
+
+            # P2-2 + Stale Antigravity snapshot countdown recalculation on Python 3.9.6 (cards + meta synced)
+            _, _, hrs_f1, _ = agy_quota_probe._format_countdown_bilingual("2099-01-01T00:00:00.5Z")
+            _, _, hrs_f2, _ = agy_quota_probe._format_countdown_bilingual("2099-01-01T00:00:00.123456789Z")
+            self.assertIsNotNone(hrs_f1)
+            self.assertIsNotNone(hrs_f2)
+
+            stale_snap = {
+                "email": "alice@example.com",
+                "tier": "Google AI Ultra",
+                "ls_version": "2.36.0",
+                "fetched_at": "2026-12-02T17:21:31+08:00",
+                "gemini_weekly": {
+                    "remaining_pct": 96.2,
+                    "reset_text": "3h 25m 后重置",
+                    "window_5h": {"kind": "5h", "remaining_pct": 96.2, "reset_time": "2020-01-01T00:00:00Z", "reset_text": "3h 25m 后重置"},
+                    "window_weekly": {"kind": "weekly", "remaining_pct": 96.8, "reset_time": "2099-01-01T00:00:00Z", "reset_text": "5天 20小时后重置"},
+                    "families": ["Gemini 4 Neon"],
+                },
+            }
+            db_agy = FleetDB(root / "agy.sqlite")
+            db_agy.set_meta("telemetry_agy_quota_json", json.dumps(stale_snap))
+            with mock.patch("fleet_hub.agy_quota_probe.discover_daemon_endpoints", return_value=[]), mock.patch(
+                "fleet_hub.agy_quota_probe.fetch_agy_lens_summary", return_value=None
+            ):
+                cards, meta_agy = agy_quota_probe.probe_antigravity_quotas(db_agy, privacy=True)
+            self.assertFalse(meta_agy["live"])
+            self.assertIn("离线快照", cards[0]["badge"])
+            self.assertIn("已到重置点", cards[0]["windows"][0]["reset"])
+            self.assertIn("已到重置点", cards[0]["meta"]["window_5h"]["reset_text"])
+            self.assertNotIn("3h 25m 后重置", cards[0]["detail"])
+
+            # P1-6: _run_probe(login_mode=True) survives navigation context destruction and writes .gcp_authenticated
+            nav_calls = {"evals": 0}
+
+            class FakePageNav:
+                url = "https://accounts.google.com/v3/signin"
+
+                async def goto(self, *_args, **_kwargs):
+                    return None
+
+                async def evaluate(self, _script):
+                    nav_calls["evals"] += 1
+                    if nav_calls["evals"] == 1:
+                        raise RuntimeError("Execution context was destroyed, most likely because of a navigation.")
+                    return {
+                        "headers": ["Credit name", "Status", "Balance", "Remaining value", "Original value"],
+                        "rows": [["Grant A", "Available", "$100.00", "$100.00", "$100.00"]],
+                    }
+
+                async def wait_for_timeout(self, _ms):
+                    if nav_calls["evals"] == 0:
+                        self.url = "https://console.cloud.google.com/billing/credits"
+
+            class FakeCtxNav:
+                async def new_page(self):
+                    return FakePageNav()
+
+                async def close(self):
+                    return None
+
+            class FakeChrNav:
+                async def launch_persistent_context(self, **_kwargs):
+                    return FakeCtxNav()
+
+            class FakePWNav:
+                async def __aenter__(self):
+                    return types.SimpleNamespace(chromium=FakeChrNav())
+
+                async def __aexit__(self, _exc_type, _exc, _tb):
+                    return False
+
+            pw_mod = types.ModuleType("playwright.async_api")
+            pw_mod.async_playwright = lambda: FakePWNav()  # type: ignore[attr-defined]
+            pw_pkg = types.ModuleType("playwright")
+            pw_pkg.async_api = pw_mod  # type: ignore[attr-defined]
+            nav_home = root / "nav-home"
+            nav_home.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(nav_home), "GFLOW_CLI_HOME": str(root / "gf-nav")}), \
+                    mock.patch.dict(sys.modules, {"playwright": pw_pkg, "playwright.async_api": pw_mod}), \
+                    mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=nav_home), \
+                    mock.patch("fleet_hub.gcp_credits_probe._build_launch_candidates", return_value=[{}]):
+                res_nav = asyncio.run(gcp_credits_probe._run_probe(login_mode=True))
+            self.assertEqual(res_nav["status"], "ok")
+            self.assertEqual(res_nav["remaining_total"], 100.0)
+            self.assertTrue((nav_home / ".config" / "ultra-maximizer" / "gcp-profile" / ".gcp_authenticated").exists())
+
+            # Unauthenticated headless probe on clean home returns needs_login without creating empty Default/
+            empty_home = root / "empty-home"
+            empty_home.mkdir()
+            with mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=empty_home), mock.patch.dict(
+                sys.modules, {"gflow_cli": None}
+            ):
+                res_no_dir = asyncio.run(gcp_credits_probe._run_probe(login_mode=False))
+            self.assertEqual(res_no_dir["status"], "needs_login")
+            self.assertFalse((empty_home / ".config" / "ultra-maximizer" / "gcp-profile" / "Default").exists())
+
+            # P2-8: gflow_wire_probe._probe_profile returns busy on ProcessSingleton without clearing cookies
+            fake_meta = types.SimpleNamespace(name="default", google_account="alice@example.com", profile_dir=root / "gf_p")
+            with mock.patch("fleet_hub.gflow_wire_probe._load_cookies", return_value=[]), \
+                    mock.patch(
+                        "fleet_hub.gflow_wire_probe._extract_cookies_headless",
+                        side_effect=RuntimeError("Failed to create a ProcessSingleton for your profile directory"),
+                    ), \
+                    mock.patch("fleet_hub.gflow_wire_probe._clear_cookies") as m_clr:
+                res_gw_busy = asyncio.run(gflow_wire_probe._probe_profile(fake_meta))
+            self.assertEqual(res_gw_busy["status"], "busy")
+            m_clr.assert_not_called()
 
 
 if __name__ == "__main__":

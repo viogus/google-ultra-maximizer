@@ -53,6 +53,7 @@ def _with_proxy_env(base_env: dict[str, str]) -> dict[str, str]:
     """Ensure proxy vars are forwarded for cloud probes when configured or auto-detected."""
     env = dict(base_env)
     secrets = load_secrets()
+    explicit = bool(secrets.fleet_proxy)
     proxy = secrets.fleet_proxy
     if not proxy and secrets.fleet_auto_proxy_port > 0 and not env.get("https_proxy") and not env.get("HTTPS_PROXY"):
         try:
@@ -61,18 +62,33 @@ def _with_proxy_env(base_env: dict[str, str]) -> dict[str, str]:
         except OSError:
             proxy = ""
     if proxy:
-        env.setdefault("HTTP_PROXY", proxy)
-        env.setdefault("HTTPS_PROXY", proxy)
-        env.setdefault("http_proxy", proxy)
-        env.setdefault("https_proxy", proxy)
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            if explicit:
+                env[k] = proxy
+            else:
+                env.setdefault(k, proxy)
         if proxy.startswith("http://127.0.0.1:"):
             port_part = proxy.rsplit(":", 1)[-1].rstrip("/")
             if port_part.isdigit():
-                env.setdefault("ALL_PROXY", f"socks5://127.0.0.1:{port_part}")
-                env.setdefault("all_proxy", f"socks5://127.0.0.1:{port_part}")
+                for k in ("ALL_PROXY", "all_proxy"):
+                    if explicit:
+                        env[k] = f"socks5://127.0.0.1:{port_part}"
+                    else:
+                        env.setdefault(k, f"socks5://127.0.0.1:{port_part}")
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
     env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env
+
+
+def _apply_playwright_browsers_env(env: dict[str, str]) -> None:
+    """Only override PLAYWRIGHT_BROWSERS_PATH when explicitly configured or the local tools dir exists."""
+    explicit_env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if explicit_env:
+        env["PLAYWRIGHT_BROWSERS_PATH"] = explicit_env
+    elif PLAYWRIGHT_BROWSERS_DIR and Path(PLAYWRIGHT_BROWSERS_DIR).expanduser().is_dir():
+        env["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+    else:
+        env.pop("PLAYWRIGHT_BROWSERS_PATH", None)
 
 
 def _probe_colab(db: FleetDB) -> dict[str, Any]:
@@ -293,10 +309,11 @@ def sync_gcp_credits_live(db: FleetDB, login_mode: bool = False) -> tuple[bool, 
         return False, "未找到 Playwright 运行时（请先安装 gflow-cli 或 playwright）", None
 
     env = _with_proxy_env(os.environ)
-    env["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+    _apply_playwright_browsers_env(env)
+    env["GFLOW_CLI_LEASE_WAIT_SECONDS"] = "0"
     cmd = wrap_cmd([str(py_bin), str(GCP_CREDITS_PROBE), *(["--login"] if login_mode else [])])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=200 if login_mode else 40, env=env)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=200 if login_mode else 55, env=env)
         parsed = _parse_probe_json(proc.stdout)
         if parsed is None:
             return False, f"GCP 账单探针未返回 JSON: {(proc.stderr or proc.stdout.strip())[:200]}", None
@@ -305,13 +322,16 @@ def sync_gcp_credits_live(db: FleetDB, login_mode: bool = False) -> tuple[bool, 
 
     status = parsed.get("status")
     if status == "ok":
+        try:
+            rem = float(parsed["remaining_total"])
+            orig = float(parsed["original_total"])
+            used = float(parsed["used_total"])
+            cnt = int(parsed["active_grants_count"])
+        except (KeyError, TypeError, ValueError):
+            return False, "GCP 账单探针返回字段不完整", parsed
         db.set_meta("telemetry_gcp_credits_json", json.dumps(parsed, ensure_ascii=False))
         db.sync_pool_budget("paid_gemini_api", float(parsed.get("original_total") or 0.0))
         invalidate_telemetry_cache()
-        rem = float(parsed["remaining_total"])
-        orig = float(parsed["original_total"])
-        used = float(parsed["used_total"])
-        cnt = int(parsed["active_grants_count"])
         return True, f"已自动同步 GCP 赠金账单（{cnt} 笔生效）：剩余 ${rem:.2f} / ${orig:.2f}（已扣 ${used:.2f}）", parsed
     if status == "busy":
         return (
@@ -482,7 +502,8 @@ def _probe_ai_studio(ai_hub: Path) -> dict[str, Any]:
 
 
 def _parse_probe_json(stdout: str) -> dict[str, Any] | None:
-    """Extract the final JSON object emitted by a subprocess, ignoring noisy structlog lines."""
+    """Extract the final probe JSON object emitted by a subprocess, ignoring noisy structlog lines."""
+    last_dict: dict[str, Any] | None = None
     for line in reversed(stdout.splitlines()):
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -492,7 +513,12 @@ def _parse_probe_json(stdout: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
-            return obj
+            if "status" in obj:
+                return obj
+            if last_dict is None:
+                last_dict = obj
+    if last_dict is not None:
+        return last_dict
     if "\n{" in stdout:
         try:
             obj = json.loads(stdout[stdout.rfind("\n{") + 1 :])
@@ -540,7 +566,8 @@ def _probe_flow_genie(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
         }
 
     env = _with_proxy_env(os.environ)
-    env["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+    _apply_playwright_browsers_env(env)
+    env["GFLOW_CLI_LEASE_WAIT_SECONDS"] = "0"
     env.setdefault("GFLOW_CLI_TELEMETRY", "0")
 
     snap: dict[str, Any] | None = None

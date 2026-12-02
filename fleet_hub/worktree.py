@@ -160,7 +160,7 @@ def _archive_inbox_and_update_status(ai_dir: Path, ai_hub: Path, project: str, t
     """Move completed section note to STATUS.md and update _REGISTRY.md date."""
     today = datetime.now().strftime("%Y-%m-%d")
     status_file = ai_dir / "STATUS.md"
-    if status_file.exists():
+    if status_file.exists() and not status_file.is_symlink():
         st = status_file.read_text(encoding="utf-8", errors="replace")
         bullet = f"- [x] **[Fleet Approved {today}]** {task['title']}（`{task['branch_name']}` -> `main` @ `{task['head_sha'][:8]}`）"
         if bullet not in st:
@@ -172,7 +172,7 @@ def _archive_inbox_and_update_status(ai_dir: Path, ai_hub: Path, project: str, t
             status_file.write_text(st, encoding="utf-8")
 
     inbox_file = ai_dir / "INBOX.md"
-    if inbox_file.exists():
+    if inbox_file.exists() and not inbox_file.is_symlink():
         content = inbox_file.read_text(encoding="utf-8", errors="replace")
         block = task.get("raw_markdown", "").strip()
         if block and block in content:
@@ -180,7 +180,7 @@ def _archive_inbox_and_update_status(ai_dir: Path, ai_hub: Path, project: str, t
             inbox_file.write_text(content, encoding="utf-8")
 
     reg_file = ai_hub / "_REGISTRY.md"
-    if reg_file.exists():
+    if reg_file.exists() and not reg_file.is_symlink():
         lines = reg_file.read_text(encoding="utf-8", errors="replace").splitlines()
         updated_lines: list[str] = []
         for line in lines:
@@ -209,9 +209,15 @@ def approve_task(db: FleetDB, ai_hub: Path, task_id: str) -> tuple[bool, str]:
         branch = _validate_safe_ref(branch, "branch_name")
     except ValueError as exc:
         return False, f"非法分支名，拒绝合入: {exc}"
+    if not branch.startswith("bot/"):
+        return False, f"仅允许合入 bot/* 隔离分支，已拒绝: {branch}"
 
     if not repo_path.exists():
         return False, f"主仓库不存在: {repo_path}"
+
+    chk_ref = _run_git(repo_path, ["check-ref-format", "--branch", branch])
+    if chk_ref.returncode != 0:
+        return False, f"非法 Git 分支引用 `{branch}`，拒绝合入"
 
     # Ensure main repo has no dirty tracked files (untracked ?? files are fine unless conflicting)
     st_proc = _run_git(repo_path, ["status", "--porcelain", "--untracked-files=no"])
@@ -222,11 +228,20 @@ def approve_task(db: FleetDB, ai_hub: Path, task_id: str) -> tuple[bool, str]:
 
     if wt_path and wt_path.exists():
         wt_st = _run_git(wt_path, ["status", "--porcelain", "--untracked-files=no"])
+        if wt_st.returncode != 0:
+            return False, f"Worktree 状态检查失败: {wt_st.stderr.strip()}"
         if wt_st.stdout.strip():
             return False, f"Worktree 尚有未提交改动，拒绝合入:\n{wt_st.stdout.strip()}"
         wt_head = _run_git(wt_path, ["rev-parse", "HEAD"]).stdout.strip()
         if task["head_sha"] and wt_head != task["head_sha"]:
             return False, f"Worktree HEAD ({wt_head[:8]}) 与待批指纹 ({task['head_sha'][:8]}) 不一致，已拦截"
+
+    ref_proc = _run_git(repo_path, ["rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"])
+    if ref_proc.returncode != 0:
+        return False, f"未找到隔离分支提交 `{branch}`: {ref_proc.stderr.strip()}"
+    target_sha = ref_proc.stdout.strip()
+    if task["head_sha"] and target_sha != task["head_sha"]:
+        return False, f"分支头提交 ({target_sha[:8]}) 与待批指纹 ({task['head_sha'][:8]}) 不一致，已拦截"
 
     cur_branch = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
     if cur_branch != "main":
@@ -234,7 +249,7 @@ def approve_task(db: FleetDB, ai_hub: Path, task_id: str) -> tuple[bool, str]:
 
     merge_proc = _run_git(
         repo_path,
-        ["merge", "--no-ff", branch, "-m", f"Merge {branch} (approved via fleet-hub) [skip ci]"],
+        ["merge", "--no-ff", target_sha, "-m", f"Merge {branch} (approved via fleet-hub) [skip ci]"],
         timeout=60,
     )
     if merge_proc.returncode != 0:

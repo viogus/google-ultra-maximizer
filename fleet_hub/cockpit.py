@@ -8,6 +8,7 @@ import http.cookies
 import json
 import math
 import re
+import socket
 import sys
 import threading
 import time
@@ -19,9 +20,16 @@ from typing import Any
 from .approval_md import render_approval_center
 from .bridges import GITHUB_REPO_URL, check_github_starred, run_wakeup_trigger, star_github_repo
 from .cockpit_ui import render_cockpit_page, render_login_page
-from .config import RuntimeSecrets, load_secrets, redact_path, save_settings_patch
+from .config import (
+    RuntimeSecrets,
+    has_disallowed_control_chars,
+    load_secrets,
+    redact_path,
+    redact_text_privacy,
+    save_settings_patch,
+)
 from .db import FleetDB
-from .notifier import send_test_message
+from .notifier import _ALLOWED_NOTIFY_SCHEMES, _TG_CHAT_RE, _TG_TOKEN_RE, send_test_message
 from .telemetry import collect_cockpit_snapshot, invalidate_telemetry_cache, sync_gcp_credits_live
 from .updater import check_for_updates, perform_self_update
 from .worktree import approve_task, request_revision, resolve_repo_map
@@ -44,17 +52,41 @@ SECRET_SETTINGS = (
 )
 MAX_BODY_BYTES = 65536
 SESSION_COOKIE_NAME = "fleet_session"
-SESSION_TTL_SEC = 30 * 86400
+SESSION_TTL_SEC = 7 * 86400
 LOGIN_WINDOW_SEC = 300.0
 LOGIN_MAX_FAILURES = 10
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_NOTIFY_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    max_concurrent_requests = 64
+
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler]) -> None:
+        self._req_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._req_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._req_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_sem.release()
+
+
+class _ReusableThreadingHTTPServerV6(_ReusableThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 def _strip_default_port(netloc: str, scheme: str) -> str:
@@ -70,27 +102,43 @@ def _safe_compare(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def _sign_session_cookie(token: str, exp_ts: int) -> str:
+def _sign_session_cookie(token: str, exp_ts: int, epoch: int = 1) -> str:
     sig = hmac.new(
         token.encode("utf-8"),
-        f"fleet-session:{exp_ts}".encode("utf-8"),
+        f"fleet-session:{epoch}:{exp_ts}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    return f"{exp_ts}.{sig}"
+    return f"{epoch}.{exp_ts}.{sig}"
 
 
-def _verify_session_cookie(cookie_val: str, token: str, now_ts: float | None = None) -> bool:
-    if not token or not cookie_val or "." not in cookie_val:
+def _verify_session_cookie(
+    cookie_val: str,
+    token: str,
+    now_ts: float | None = None,
+    expected_epoch: int = 1,
+) -> bool:
+    if not token or not cookie_val or cookie_val.count(".") != 2:
         return False
-    exp_str, _, sig = cookie_val.partition(".")
-    if not exp_str.isascii() or not exp_str.isdigit() or not sig:
+    epoch_str, exp_str, sig = cookie_val.split(".", 2)
+    if (
+        not epoch_str.isascii()
+        or not epoch_str.isdigit()
+        or len(epoch_str) > 10
+        or not exp_str.isascii()
+        or not exp_str.isdigit()
+        or len(exp_str) > 12
+        or not sig
+    ):
         return False
+    epoch = int(epoch_str)
     exp_ts = int(exp_str)
-    cur_ts = time.time() if now_ts is None else now_ts
-    if exp_ts <= cur_ts:
+    if epoch != expected_epoch:
         return False
-    expected = _sign_session_cookie(token, exp_ts)
-    return _safe_compare(f"{exp_ts}.{sig}", expected)
+    cur_ts = time.time() if now_ts is None else now_ts
+    if exp_ts <= cur_ts or exp_ts > cur_ts + SESSION_TTL_SEC + 86400:
+        return False
+    expected = _sign_session_cookie(token, exp_ts, epoch=epoch)
+    return _safe_compare(f"{epoch}.{exp_ts}.{sig}", expected)
 
 
 def _extract_cookie(cookie_header: str, name: str) -> str:
@@ -134,6 +182,9 @@ def _redact_state_payload(
         for k in ("worktree_path", "project_repo_path", "source_file"):
             if item.get(k):
                 item[k] = redact_path(str(item[k]), privacy=True)
+        for k in ("title", "diff_stat", "verify_output", "raw_markdown", "revision_note"):
+            if item.get(k):
+                item[k] = redact_text_privacy(str(item[k]), privacy=True)
         red_tasks.append(item)
     red_repos = [
         {
@@ -143,9 +194,8 @@ def _redact_state_payload(
         }
         for r in repos
     ]
-    home_str = str(Path.home())
     red_events = [
-        {**ev, "detail": str(ev.get("detail") or "").replace(home_str, "~")}
+        {**ev, "detail": redact_text_privacy(str(ev.get("detail") or ""), privacy=True)}
         for ev in events
     ]
     return red_tasks, red_repos, red_events
@@ -174,7 +224,9 @@ class CockpitServer:
             requested_host = "127.0.0.1"
         self.bind_host = requested_host
         self._non_loopback_bound = self.bind_host.lower() not in _LOOPBACK_HOSTS
-        self.server = _ReusableThreadingHTTPServer((self.bind_host, port), self._make_handler())
+        bind_addr = self.bind_host[1:-1] if (self.bind_host.startswith("[") and self.bind_host.endswith("]")) else self.bind_host
+        srv_cls = _ReusableThreadingHTTPServerV6 if ":" in bind_addr else _ReusableThreadingHTTPServer
+        self.server = srv_cls((bind_addr, port), self._make_handler())
 
     def _is_login_rate_limited(self, client_ip: str) -> bool:
         cutoff = time.monotonic() - LOGIN_WINDOW_SEC
@@ -237,11 +289,11 @@ class CockpitServer:
                     self.send_header("Content-Security-Policy", _HTML_CSP)
 
             def _log_reject(self, reason: str, path: str) -> None:
-                peer = str(self.client_address[0]) if self.client_address else "-"
-                host = (self.headers.get("Host") or "-").strip()
-                origin = (self.headers.get("Origin") or "-").strip()
-                sec_fetch = (self.headers.get("Sec-Fetch-Site") or "-").strip()
-                clean_path = urllib.parse.urlsplit(path).path or "/"
+                peer = str(self.client_address[0])[:64] if self.client_address else "-"
+                host = (self.headers.get("Host") or "-").strip()[:120]
+                origin = (self.headers.get("Origin") or "-").strip()[:120]
+                sec_fetch = (self.headers.get("Sec-Fetch-Site") or "-").strip()[:64]
+                clean_path = (urllib.parse.urlsplit(path).path or "/")[:120]
                 try:
                     sys.stderr.write(
                         f"[cockpit] reject={reason} path={clean_path!r} peer={peer} "
@@ -301,8 +353,9 @@ class CockpitServer:
                 code: int = 303,
                 extra_headers: list[tuple[str, str]] | None = None,
             ) -> None:
+                safe_loc = "/" if ("\r" in location or "\n" in location) else location
                 self.send_response(code)
-                self.send_header("Location", location)
+                self.send_header("Location", safe_loc)
                 self.send_header("Content-Length", "0")
                 for hk, hv in extra_headers or ():
                     self.send_header(hk, hv)
@@ -320,14 +373,16 @@ class CockpitServer:
                     return False
                 if self.client_address[0] not in ("127.0.0.1", "::1"):
                     return False
-                proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
-                return proto == "https"
+                raw_proto = ", ".join(self.headers.get_all("X-Forwarded-Proto") or ())
+                parts = [p.strip().lower() for p in raw_proto.split(",") if p.strip()]
+                return bool(parts and parts[-1] == "https")
 
             def _allowed_host_set(self, runtime: RuntimeSecrets) -> set[str]:
                 port = self._bound_port()
                 allowed = {
                     "127.0.0.1",
                     "localhost",
+                    "::1",
                     "[::1]",
                     f"127.0.0.1:{port}",
                     f"localhost:{port}",
@@ -341,7 +396,10 @@ class CockpitServer:
                 return allowed
 
             def _is_allowed_host(self, runtime: RuntimeSecrets) -> bool:
-                host = (self.headers.get("Host") or "").strip().lower()
+                host_vals = self.headers.get_all("Host") or []
+                if len(host_vals) > 1:
+                    return False
+                host = (host_vals[0] if host_vals else "").strip().lower()
                 if not host:
                     return (not cockpit._non_loopback_bound) and (not runtime.fleet_access_token)
                 if cockpit._non_loopback_bound and not runtime.remote_access_configured:
@@ -377,25 +435,42 @@ class CockpitServer:
                     return False
                 return True
 
-            def _is_authenticated(self, runtime: RuntimeSecrets) -> bool:
+            def _check_auth(self, runtime: RuntimeSecrets) -> tuple[bool, bool]:
+                """Return (authenticated, rate_limited) sharing per-IP throttle across Bearer & /login."""
                 if cockpit._non_loopback_bound and not runtime.remote_access_configured:
-                    return False
+                    return False, False
                 if not runtime.fleet_access_token:
-                    return True
+                    return True, False
                 auth = (self.headers.get("Authorization") or "").strip()
-                if auth.startswith("Bearer "):
+                if auth[:7].lower() == "bearer ":
+                    client_ip = self._client_ip(runtime)
+                    if cockpit._is_login_rate_limited(client_ip):
+                        self._log_reject("too_many_attempts", self.path)
+                        return False, True
                     supplied = auth[7:].strip()
                     if supplied and _safe_compare(supplied, runtime.fleet_access_token):
-                        return True
+                        cockpit._clear_login_failures(client_ip)
+                        return True, False
+                    cockpit._record_login_failure(client_ip)
+                    self._log_reject("invalid_bearer", self.path)
+                    return False, False
                 cookie_val = _extract_cookie(self.headers.get("Cookie") or "", SESSION_COOKIE_NAME)
-                if cookie_val and _verify_session_cookie(cookie_val, runtime.fleet_access_token):
-                    return True
-                return False
+                if cookie_val and _verify_session_cookie(
+                    cookie_val,
+                    runtime.fleet_access_token,
+                    expected_epoch=cockpit.db.get_session_epoch(),
+                ):
+                    return True, False
+                return False, False
+
+            def _is_authenticated(self, runtime: RuntimeSecrets) -> bool:
+                ok, _ = self._check_auth(runtime)
+                return ok
 
             def _client_ip(self, runtime: RuntimeSecrets) -> str:
                 peer = str(self.client_address[0])
                 if runtime.fleet_trust_proxy and peer in ("127.0.0.1", "::1"):
-                    xff = (self.headers.get("X-Forwarded-For") or "").strip()
+                    xff = ", ".join(self.headers.get_all("X-Forwarded-For") or ()).strip()
                     if xff:
                         for entry in reversed(xff.split(",")):
                             cand = entry.strip()
@@ -404,16 +479,33 @@ class CockpitServer:
                 return peer
 
             def _read_body(self) -> str:
-                if "chunked" in (self.headers.get("Transfer-Encoding", "")).lower():
+                te_vals = self.headers.get_all("Transfer-Encoding") or []
+                cl_vals = self.headers.get_all("Content-Length") or []
+                if te_vals and cl_vals:
+                    raise ValueError("conflicting_framing")
+                if len(cl_vals) > 1:
+                    raise ValueError("duplicate_content_length")
+                deadline = time.monotonic() + 15.0
+                if any("chunked" in v.lower() for v in te_vals):
                     chunks: list[bytes] = []
                     total = 0
+                    empty_lines = 0
+                    chunk_count = 0
                     while True:
+                        if time.monotonic() > deadline:
+                            raise ValueError("body_timeout")
                         raw_line = self.rfile.readline(1024)
                         if not raw_line:
                             break
                         line = raw_line.strip()
                         if not line:
+                            empty_lines += 1
+                            if empty_lines > 8:
+                                raise ValueError("too_many_empty_lines")
                             continue
+                        chunk_count += 1
+                        if chunk_count > 256:
+                            raise ValueError("too_many_chunks")
                         size = int(line.split(b";", 1)[0], 16)
                         if size < 0:
                             raise ValueError("negative_chunk_size")
@@ -429,8 +521,8 @@ class CockpitServer:
                         total += size
                         self.rfile.readline(1024)
                     return b"".join(chunks).decode("utf-8", errors="replace")
-                raw_len = (self.headers.get("Content-Length") or "0").strip()
-                if not raw_len.isascii() or not raw_len.isdigit():
+                raw_len = (cl_vals[0] if cl_vals else "0").strip()
+                if not raw_len.isascii() or not raw_len.isdigit() or len(raw_len) > 10:
                     raise ValueError("invalid_content_length")
                 length = int(raw_len)
                 if length < 0 or length > MAX_BODY_BYTES:
@@ -443,7 +535,10 @@ class CockpitServer:
                     self._log_reject("forbidden_host", self.path)
                     self._send_json(403, {"ok": False, "error": "forbidden_host"})
                     return
-                parsed = urllib.parse.urlparse(self.path)
+                if not self.path.startswith("/") or self.path.startswith("//"):
+                    self._send_json(400, {"ok": False, "error": "invalid_path"})
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
                 if parsed.path == "/favicon.ico":
                     self.send_response(204)
                     self.send_header("Content-Length", "0")
@@ -460,7 +555,8 @@ class CockpitServer:
                 lang = lang_q if lang_q in ("zh", "en") else None
 
                 if parsed.path == "/api/health":
-                    if (runtime.fleet_access_token or cockpit._non_loopback_bound) and not self._is_authenticated(runtime):
+                    auth_ok, _ = self._check_auth(runtime)
+                    if (runtime.fleet_access_token or cockpit._non_loopback_bound) and not auth_ok:
                         self._send_json(200, {"ok": True, "auth_required": True})
                         return
                     self._send_json(
@@ -479,14 +575,17 @@ class CockpitServer:
                     return
 
                 if parsed.path == "/login":
-                    if not runtime.fleet_access_token or self._is_authenticated(runtime):
+                    if (not runtime.fleet_access_token and not cockpit._non_loopback_bound) or self._is_authenticated(runtime):
                         self._redirect("/", code=302)
                         return
                     self._send_html(200, render_login_page(lang=lang or runtime.ui_lang))
                     return
 
-                if not self._is_authenticated(runtime):
-                    if parsed.path == "/":
+                auth_ok, rate_limited = self._check_auth(runtime)
+                if not auth_ok:
+                    if rate_limited:
+                        self._send_json(429, {"ok": False, "error": "too_many_attempts"})
+                    elif parsed.path == "/":
                         self._redirect("/login", code=302)
                     else:
                         self._send_json(
@@ -561,14 +660,18 @@ class CockpitServer:
 
             def do_POST(self) -> None:
                 runtime = load_secrets()
-                parsed = urllib.parse.urlparse(self.path)
                 ctype = self.headers.get("Content-Type", "")
-                is_json = "application/json" in ctype
+                is_json = "application/json" in ctype.lower()
 
                 if not self._is_allowed_host(runtime):
-                    self._log_reject("forbidden_host", parsed.path)
+                    self._log_reject("forbidden_host", self.path)
                     self._send_json(403, {"ok": False, "error": "forbidden_host"})
                     return
+
+                if not self.path.startswith("/") or self.path.startswith("//"):
+                    self._send_json(400, {"ok": False, "error": "invalid_path"})
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
 
                 if not self._is_same_origin(runtime):
                     self._log_reject("forbidden_origin", parsed.path)
@@ -636,7 +739,11 @@ class CockpitServer:
                         return
                     cockpit._clear_login_failures(client_ip)
                     exp_ts = int(time.time()) + SESSION_TTL_SEC
-                    cookie_val = _sign_session_cookie(runtime.fleet_access_token, exp_ts)
+                    cookie_val = _sign_session_cookie(
+                        runtime.fleet_access_token,
+                        exp_ts,
+                        epoch=cockpit.db.get_session_epoch(),
+                    )
                     secure_attr = "; Secure" if self._is_https_request(runtime) else ""
                     cookie_str = (
                         f"{SESSION_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Lax; Path=/; "
@@ -648,8 +755,11 @@ class CockpitServer:
                         self._redirect("/", code=303, extra_headers=[("Set-Cookie", cookie_str)])
                     return
 
-                if not self._is_authenticated(runtime):
-                    if is_json:
+                auth_ok, rate_limited = self._check_auth(runtime)
+                if not auth_ok:
+                    if rate_limited:
+                        self._send_json(429, {"ok": False, "error": "too_many_attempts"})
+                    elif is_json:
                         self._send_json(
                             401,
                             {"ok": False, "error": "unauthorized"},
@@ -687,6 +797,8 @@ class CockpitServer:
                     return
 
                 if parsed.path == "/logout":
+                    cockpit.db.bump_session_epoch()
+                    cockpit.csrf_token = cockpit.db.rotate_csrf_token()
                     secure_attr = "; Secure" if self._is_https_request(runtime) else ""
                     cookie_str = (
                         f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; "
@@ -772,7 +884,10 @@ class CockpitServer:
                     elif ok:
                         self._redirect(_home_redirect_url("1", msg))
                     else:
-                        self._redirect(str(star_data.get("fallback_url") or GITHUB_REPO_URL), code=303)
+                        fb_url = str(star_data.get("fallback_url") or GITHUB_REPO_URL)
+                        if not fb_url.startswith(GITHUB_REPO_URL):
+                            fb_url = GITHUB_REPO_URL
+                        self._redirect(fb_url, code=303)
                     return
 
                 if parsed.path == "/api/github-star-dismiss":
@@ -821,7 +936,7 @@ class CockpitServer:
         for key in TEXT_SETTINGS:
             if key in form:
                 raw_text = str(form.get(key) or "").strip()
-                if any(ch in raw_text for ch in ("\r", "\n", "\x00")):
+                if has_disallowed_control_chars(raw_text):
                     return False, f"{key} 不允许包含换行或控制字符"
                 if key == "GEMINI_TRIAGE_MODEL" and raw_text and not _MODEL_NAME_RE.fullmatch(raw_text):
                     return False, "GEMINI_TRIAGE_MODEL 格式非法"
@@ -832,12 +947,22 @@ class CockpitServer:
         for key in SECRET_SETTINGS:
             raw_secret = str(form.get(key) or "").strip()
             if raw_secret:
-                if any(ch in raw_secret for ch in ("\r", "\n", "\x00")):
+                if has_disallowed_control_chars(raw_secret):
                     return False, f"{key} 不允许包含换行或控制字符"
                 if key == "FLEET_NOTIFY_URLS":
                     tokens = [tok.strip() for tok in raw_secret.replace(";", ",").split(",") if tok.strip()]
-                    if not tokens or any(tok.startswith("-") or not _NOTIFY_SCHEME_RE.match(tok) for tok in tokens):
+                    if not tokens or any(
+                        tok.startswith("-")
+                        or "://" not in tok
+                        or any(ch.isspace() for ch in tok)
+                        or tok.split("://", 1)[0].lower() not in _ALLOWED_NOTIFY_SCHEMES
+                        for tok in tokens
+                    ):
                         return False, "FLEET_NOTIFY_URLS 必须是合法的通知 URL（例如 tgram://... 或 bark://...）"
+                if key == "TELEGRAM_BOT_TOKEN" and not _TG_TOKEN_RE.fullmatch(raw_secret):
+                    return False, "TELEGRAM_BOT_TOKEN 格式非法"
+                if key == "TELEGRAM_CHAT_ID" and not _TG_CHAT_RE.fullmatch(raw_secret):
+                    return False, "TELEGRAM_CHAT_ID 格式非法"
                 patch[key] = raw_secret
 
         save_settings_patch(patch)

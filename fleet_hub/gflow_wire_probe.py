@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import secrets as _secrets
 import sys
+import threading
 import time
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
@@ -76,6 +79,37 @@ def _read_cookie_store() -> dict[str, Any]:
         return {}
 
 
+_LOCK_ERROR_MARKERS = (
+    "processsingleton",
+    "profile is already in use",
+    "profile directory is already in use",
+    "singletonlock",
+)
+
+
+def _is_profile_lock_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates ProfileLease or Chromium profile locking."""
+    if isinstance(exc, ProfileLockedError) or exc.__class__.__name__ == "ProfileLockedError":
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _LOCK_ERROR_MARKERS)
+
+
+@contextlib.asynccontextmanager
+async def _nonblocking_profile_lease(profile_dir: Path):
+    lease = ProfileLease(profile_dir)
+    if hasattr(lease, "try_acquire"):
+        if not lease.try_acquire():
+            raise ProfileLockedError(f"profile {profile_dir} is locked")
+        try:
+            yield
+        finally:
+            lease.release()
+        return
+    async with lease:
+        yield
+
+
 def _write_cookie_store(profiles: dict[str, Any]) -> None:
     if not profiles:
         COOKIE_CACHE_PATH.unlink(missing_ok=True)
@@ -86,8 +120,11 @@ def _write_cookie_store(profiles: dict[str, Any]) -> None:
             os.chmod(COOKIE_CACHE_PATH.parent, 0o700)
         except OSError:
             pass
-    tmp = COOKIE_CACHE_PATH.with_name(f".{COOKIE_CACHE_PATH.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = COOKIE_CACHE_PATH.with_name(
+        f".{COOKIE_CACHE_PATH.name}.{os.getpid()}.{threading.get_ident()}.{_secrets.token_hex(4)}.tmp"
+    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"profiles": profiles}, ensure_ascii=False))
@@ -144,7 +181,7 @@ async def _extract_cookies_headless(profile_dir: Path, profile_name: str = "defa
         pass
     channel = channel_for_profile(profile_dir)
     now_epoch = time.time()
-    async with ProfileLease(profile_dir), async_playwright() as pw:
+    async with _nonblocking_profile_lease(profile_dir), async_playwright() as pw:
         ctx = await pw.chromium.launch_persistent_context(
             user_data_dir=str(profile_dir),
             channel=channel,
@@ -264,9 +301,9 @@ async def _probe_profile(meta: Any) -> dict[str, Any]:
     # 2. Headless cookie extraction + pure-HTTPS wire read
     try:
         pairs = await _extract_cookies_headless(meta.profile_dir, profile_name=meta.name)
-    except ProfileLockedError:
-        return {"status": "busy", "profile": meta.name, "reason": "profile_locked"}
-    except Exception:
+    except Exception as exc:
+        if _is_profile_lock_error(exc):
+            return {"status": "busy", "profile": meta.name, "reason": "profile_locked"}
         pairs = []
 
     if pairs:
@@ -287,17 +324,17 @@ async def _probe_profile(meta: Any) -> dict[str, Any]:
     res = None
     try:
         res = await renew_profile(meta.profile_dir, source="fleet_probe")
-    except ProfileLockedError:
-        return {"status": "busy", "profile": meta.name, "reason": "profile_locked"}
-    except Exception:
+    except Exception as exc:
+        if _is_profile_lock_error(exc):
+            return {"status": "busy", "profile": meta.name, "reason": "profile_locked"}
         res = None
 
     if res is not None and (getattr(res, "renewed", False) or getattr(res, "result", "") == "labs_unverified"):
         try:
             pairs = await _extract_cookies_headless(meta.profile_dir, profile_name=meta.name)
-        except ProfileLockedError:
-            return {"status": "busy", "profile": meta.name, "reason": "profile_locked"}
-        except Exception:
+        except Exception as exc:
+            if _is_profile_lock_error(exc):
+                return {"status": "busy", "profile": meta.name, "reason": "profile_locked"}
             pairs = []
         if pairs:
             try:

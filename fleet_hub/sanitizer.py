@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,10 +39,20 @@ def sanitize_gdoc_pointers(ai_hub: Path) -> list[str]:
         return messages
 
     gdrive_bin = shutil.which("gdrive")
+    ai_hub_resolved = ai_hub.resolve()
     for gdoc_path in sorted(ai_hub.rglob("*.md.gdoc")):
+        if gdoc_path.is_symlink():
+            continue
         if "_archive" in gdoc_path.relative_to(ai_hub).parts:
             continue
         target_md = gdoc_path.with_suffix("")  # removes .gdoc -> keeps .md
+        if target_md.is_symlink():
+            continue
+        try:
+            if not target_md.parent.resolve().is_relative_to(ai_hub_resolved):
+                continue
+        except OSError:
+            continue
         if target_md.exists() and target_md.stat().st_size > 0:
             continue
         try:
@@ -123,11 +134,16 @@ def verify_task_assets(project_ai_dir: Path, raw_markdown: str, debounce_sec: in
     for rel in refs:
         if ".." in Path(rel).parts or rel.startswith("/"):
             return False, f"unsafe_attachment_path:{rel}"
-        candidate = (specs_root / rel).resolve()
+        raw_cand = specs_root / rel
+        if raw_cand.is_symlink():
+            return False, f"unsafe_attachment_path:{rel}"
+        candidate = raw_cand.resolve()
         if not candidate.is_relative_to(specs_root):
             return False, f"unsafe_attachment_path:{rel}"
         if not candidate.exists():
             return False, f"missing_attachment:{rel}"
+        if not candidate.is_file():
+            return False, f"unsafe_attachment_path:{rel}"
         age = now - candidate.stat().st_mtime
         if age < debounce_sec:
             return False, f"sync_debounce:{rel} ({age:.1f}s < {debounce_sec}s)"
@@ -139,9 +155,16 @@ def verify_task_assets(project_ai_dir: Path, raw_markdown: str, debounce_sec: in
                         return False, f"zip_too_many_entries:{rel}"
                     if sum(i.file_size for i in infos) > MAX_ZIP_UNCOMPRESSED_BYTES:
                         return False, f"zip_uncompressed_too_large:{rel}"
-                    bad = zf.testzip()
-                    if bad is not None:
-                        return False, f"corrupt_zip:{rel}:{bad}"
-            except zipfile.BadZipFile:
+                    actual_bytes = 0
+                    for info in infos:
+                        with zf.open(info, "r") as zmember:
+                            while True:
+                                chunk = zmember.read(65536)
+                                if not chunk:
+                                    break
+                                actual_bytes += len(chunk)
+                                if actual_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
+                                    return False, f"zip_uncompressed_too_large:{rel}"
+            except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error):
                 return False, f"incomplete_zip:{rel}"
     return True, f"verified_{len(refs)}_assets"
