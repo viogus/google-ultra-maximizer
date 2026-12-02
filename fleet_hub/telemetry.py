@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import threading
 import time
@@ -24,6 +23,7 @@ from .config import (
     HUB_ROOT,
     PLAYWRIGHT_BROWSERS_DIR,
     WORKSPACE_ROOT,
+    build_proxy_env,
     load_secrets,
     mask_email,
     redact_path,
@@ -51,33 +51,7 @@ GDRIVE_TRASH_RE = re.compile(r"Trash:\s*([^\r\n]+)")
 
 def _with_proxy_env(base_env: dict[str, str]) -> dict[str, str]:
     """Ensure proxy vars are forwarded for cloud probes when configured or auto-detected."""
-    env = dict(base_env)
-    secrets = load_secrets()
-    explicit = bool(secrets.fleet_proxy)
-    proxy = secrets.fleet_proxy
-    if not proxy and secrets.fleet_auto_proxy_port > 0 and not env.get("https_proxy") and not env.get("HTTPS_PROXY"):
-        try:
-            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.4):
-                proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
-        except OSError:
-            proxy = ""
-    if proxy:
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            if explicit:
-                env[k] = proxy
-            else:
-                env.setdefault(k, proxy)
-        if proxy.startswith("http://127.0.0.1:"):
-            port_part = proxy.rsplit(":", 1)[-1].rstrip("/")
-            if port_part.isdigit():
-                for k in ("ALL_PROXY", "all_proxy"):
-                    if explicit:
-                        env[k] = f"socks5://127.0.0.1:{port_part}"
-                    else:
-                        env.setdefault(k, f"socks5://127.0.0.1:{port_part}")
-    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
-    env.setdefault("no_proxy", "127.0.0.1,localhost")
-    return env
+    return build_proxy_env(load_secrets(), base_env)
 
 
 def _apply_playwright_browsers_env(env: dict[str, str]) -> None:
@@ -102,6 +76,7 @@ def _probe_colab(db: FleetDB) -> dict[str, Any]:
         try:
             proc = subprocess.run(
                 wrap_cmd([str(colab_bin), "usage"]),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=12,
@@ -207,6 +182,7 @@ def _probe_storage(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
         try:
             proc = subprocess.run(
                 gd_cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=12,
@@ -313,7 +289,14 @@ def sync_gcp_credits_live(db: FleetDB, login_mode: bool = False) -> tuple[bool, 
     env["GFLOW_CLI_LEASE_WAIT_SECONDS"] = "0"
     cmd = wrap_cmd([str(py_bin), str(GCP_CREDITS_PROBE), *(["--login"] if login_mode else [])])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=200 if login_mode else 55, env=env)
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=200 if login_mode else 55,
+            env=env,
+        )
         parsed = _parse_probe_json(proc.stdout)
         if parsed is None:
             return False, f"GCP 账单探针未返回 JSON: {(proc.stderr or proc.stdout.strip())[:200]}", None
@@ -536,7 +519,7 @@ def _parse_probe_json(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _probe_flow_genie(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
+def _probe_flow_genie(db: FleetDB, privacy: bool = False, force: bool = False) -> dict[str, Any]:
     """Probe gflow-cli credits silently via pure-HTTPS nzlxg wire probe (0 browser popups)."""
     secrets = load_secrets()
     now = datetime.now()
@@ -576,8 +559,10 @@ def _probe_flow_genie(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
     busy_locked = False
 
     try:
+        cmd = wrap_cmd([str(gflow_py), str(GFLOW_WIRE_PROBE), *(["--force"] if force else [])])
         cred_proc = subprocess.run(
-            wrap_cmd([str(gflow_py), str(GFLOW_WIRE_PROBE)]),
+            cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
@@ -681,6 +666,7 @@ def collect_live_telemetry(
     ai_hub: Path,
     force: bool = False,
     privacy: bool | None = None,
+    bypass_probe_cooldown: bool = False,
 ) -> list[dict[str, Any]]:
     """Return all live quota pool cards with a 180-second cache keyed by privacy mode."""
     secrets = load_secrets()
@@ -696,7 +682,7 @@ def collect_live_telemetry(
         f_agy = pool.submit(probe_antigravity_quotas, db, use_privacy)
         f_colab = pool.submit(_probe_colab, db)
         f_storage = pool.submit(_probe_storage, db, use_privacy)
-        f_flow = pool.submit(_probe_flow_genie, db, use_privacy)
+        f_flow = pool.submit(_probe_flow_genie, db, use_privacy, bypass_probe_cooldown)
 
         agy_cards, agy_meta = f_agy.result()
         cards = [
@@ -709,11 +695,13 @@ def collect_live_telemetry(
         ]
 
     meta_out = {"lens": agy_meta.get("lens")}
+    refreshed_at = now_iso()
     with _CACHE_LOCK:
         if force:
             _CACHE_BY_PRIVACY.clear()
         _CACHE_BY_PRIVACY[use_privacy] = {
             "ts": time.time(),
+            "refreshed_at": refreshed_at,
             "cards": cards,
             "meta": meta_out,
         }
@@ -732,13 +720,22 @@ def collect_cockpit_snapshot(
     ai_hub: Path,
     force: bool = False,
     privacy: bool | None = None,
+    bypass_probe_cooldown: bool = False,
 ) -> dict[str, Any]:
     """Collect unified pools, burn advisor recommendations, routing verdict, and wheel bridges."""
     secrets = load_secrets()
     use_privacy = secrets.fleet_privacy_mode if privacy is None else bool(privacy)
-    cards = collect_live_telemetry(db, ai_hub, force=force, privacy=use_privacy)
+    cards = collect_live_telemetry(
+        db,
+        ai_hub,
+        force=force,
+        privacy=use_privacy,
+        bypass_probe_cooldown=bypass_probe_cooldown,
+    )
     with _CACHE_LOCK:
-        lens_stats = ((_CACHE_BY_PRIVACY.get(use_privacy) or {}).get("meta") or {}).get("lens")
+        cache_entry = _CACHE_BY_PRIVACY.get(use_privacy) or {}
+        lens_stats = (cache_entry.get("meta") or {}).get("lens")
+        refreshed_at = str(cache_entry.get("refreshed_at") or now_iso())
     if lens_stats is None:
         cached_lens = db.get_meta("telemetry_agy_lens_json", "")
         if cached_lens:
@@ -761,4 +758,5 @@ def collect_cockpit_snapshot(
         "bridges": bridges,
         "lens": lens_stats,
         "capabilities": capabilities,
+        "refreshed_at": refreshed_at,
     }

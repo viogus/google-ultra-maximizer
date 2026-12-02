@@ -2877,6 +2877,8 @@ class TestFleetHub(unittest.TestCase):
             db_agy = FleetDB(root / "agy.sqlite")
             db_agy.set_meta("telemetry_agy_quota_json", json.dumps(stale_snap))
             with mock.patch("fleet_hub.agy_quota_probe.discover_daemon_endpoints", return_value=[]), mock.patch(
+                "fleet_hub.agy_quota_probe.fetch_quota_via_antigravity_usage", return_value=None
+            ), mock.patch(
                 "fleet_hub.agy_quota_probe.fetch_agy_lens_summary", return_value=None
             ):
                 cards, meta_agy = agy_quota_probe.probe_antigravity_quotas(db_agy, privacy=True)
@@ -2884,6 +2886,8 @@ class TestFleetHub(unittest.TestCase):
             self.assertIn("离线快照", cards[0]["badge"])
             self.assertIn("已到重置点", cards[0]["windows"][0]["reset"])
             self.assertIn("已到重置点", cards[0]["meta"]["window_5h"]["reset_text"])
+            self.assertIn("已到重置点", cards[0]["meta"]["reset_text"])
+            self.assertEqual(cards[0]["meta"]["hours_left"], 0.0)
             self.assertNotIn("3h 25m 后重置", cards[0]["detail"])
 
             # P1-6: _run_probe(login_mode=True) survives navigation context destruction and writes .gcp_authenticated
@@ -2953,7 +2957,8 @@ class TestFleetHub(unittest.TestCase):
 
             # P2-8: gflow_wire_probe._probe_profile returns busy on ProcessSingleton without clearing cookies
             fake_meta = types.SimpleNamespace(name="default", google_account="alice@example.com", profile_dir=root / "gf_p")
-            with mock.patch("fleet_hub.gflow_wire_probe._load_cookies", return_value=[]), \
+            with mock.patch.object(gflow_wire_probe, "COOKIE_CACHE_PATH", root / "gw_busy_cookies.json"), \
+                    mock.patch("fleet_hub.gflow_wire_probe._load_cookies", return_value=[]), \
                     mock.patch(
                         "fleet_hub.gflow_wire_probe._extract_cookies_headless",
                         side_effect=RuntimeError("Failed to create a ProcessSingleton for your profile directory"),
@@ -2962,6 +2967,213 @@ class TestFleetHub(unittest.TestCase):
                 res_gw_busy = asyncio.run(gflow_wire_probe._probe_profile(fake_meta))
             self.assertEqual(res_gw_busy["status"], "busy")
             m_clr.assert_not_called()
+
+    def test_freshness_cloud_fallback_system_proxy_cooldown_and_cockpit_autorefresh(self) -> None:
+        from fleet_hub import agy_quota_probe, gflow_wire_probe
+        from fleet_hub.config import build_proxy_env, is_valid_proxy_url, resolve_effective_proxy
+
+        with tempfile.TemporaryDirectory(prefix="fleet-fresh-") as td:
+            root = Path(td)
+
+            # 1. Antigravity headless cloud API fallback when LS daemon is offline
+            cloud_json = {
+                "timestamp": "2026-12-02T15:00:00Z",
+                "method": "google",
+                "email": "bob@example.com",
+                "planType": "Google AI Ultra",
+                "models": [
+                    {
+                        "label": "Gemini 4 Neon",
+                        "modelId": "gemini-4-neon",
+                        "remainingPercentage": 0.915,
+                        "isExhausted": False,
+                        "resetTime": "2099-01-01T00:00:00Z",
+                        "isAutocompleteOnly": False,
+                    },
+                    {
+                        "label": "Gemini 2.5 Flash Autocomplete",
+                        "modelId": "gemini-2.5-flash",
+                        "remainingPercentage": 0.05,
+                        "isExhausted": False,
+                        "resetTime": "2099-01-01T00:00:00Z",
+                        "isAutocompleteOnly": True,
+                    },
+                    {
+                        "label": "Claude Opus 5.5",
+                        "modelId": "claude-opus-5-5",
+                        "remainingPercentage": 1.0,
+                        "isExhausted": False,
+                        "resetTime": "",
+                        "isAutocompleteOnly": False,
+                    },
+                ],
+            }
+            self.assertIsNone(
+                agy_quota_probe.parse_antigravity_usage_payload(
+                    {"models": [{"label": "Gemini Bad", "remainingPercentage": float("nan")}]}
+                )
+            )
+            db = FleetDB(root / "fresh.sqlite")
+            fake_cli = root / "antigravity-usage"
+            fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            with (
+                mock.patch("fleet_hub.agy_quota_probe.discover_daemon_endpoints", return_value=[]),
+                mock.patch("fleet_hub.agy_quota_probe.resolve_tool_bin", return_value=fake_cli),
+                mock.patch("fleet_hub.agy_quota_probe.fetch_agy_lens_summary", return_value=None),
+                mock.patch("fleet_hub.agy_quota_probe.load_secrets", return_value=RuntimeSecrets(fleet_auto_proxy_port=0)),
+                mock.patch(
+                    "fleet_hub.agy_quota_probe.subprocess.run",
+                    return_value=mock.Mock(returncode=0, stdout=json.dumps(cloud_json), stderr=""),
+                ),
+            ):
+                cards, meta_cloud = agy_quota_probe.probe_antigravity_quotas(db, privacy=True)
+
+            self.assertTrue(meta_cloud["live"])
+            self.assertEqual(meta_cloud["source"], "cloud_api")
+            self.assertEqual(len(cards), 2)
+            self.assertIn("官方云端 API", cards[0]["badge"])
+            self.assertAlmostEqual(cards[0]["pct"], 91.5, places=1)
+            self.assertEqual(cards[1]["pct"], 100.0)
+            self.assertIn("待唤醒", cards[1]["meta"]["reset_text"])
+            self.assertNotIn("未知重置时间", cards[1]["detail"])
+            self.assertIn("b***@example.com", cards[0]["detail"])
+
+            # 2. System proxy auto-detection ignores ambient NO_PROXY/global env leakage & avoids invalid SOCKS in ProxyHandler
+            sec_auto = RuntimeSecrets(fleet_proxy="", fleet_auto_proxy_port=1082)
+            with (
+                mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1,localhost", "HTTPS_PROXY": "http://127.0.0.1:9999"}, clear=True),
+                mock.patch("fleet_hub.config._get_os_proxies", return_value={"http": "http://127.0.0.1:6152", "https": "http://127.0.0.1:6152"}),
+            ):
+                p_url, is_exp, socks = resolve_effective_proxy(sec_auto, {})
+                env_auto = build_proxy_env(sec_auto, {"NO_PROXY": "127.0.0.1,localhost"})
+            self.assertEqual(p_url, "http://127.0.0.1:6152")
+            self.assertFalse(is_exp)
+            self.assertEqual(socks, "")
+            self.assertEqual(env_auto["HTTPS_PROXY"], "http://127.0.0.1:6152")
+            self.assertNotIn("ALL_PROXY", env_auto)
+
+            # SOCKS-only OS proxy never leaks socks5:// into ProxyHandler / HTTP_PROXY
+            with mock.patch("fleet_hub.config._get_os_proxies", return_value={"socks": "socks://127.0.0.1:6153"}):
+                p_sock, _, socks_only = resolve_effective_proxy(sec_auto, {})
+                env_sock = build_proxy_env(sec_auto, {})
+            self.assertEqual(p_sock, "")
+            self.assertEqual(socks_only, "socks5://127.0.0.1:6153")
+            self.assertNotIn("HTTPS_PROXY", env_sock)
+            self.assertEqual(env_sock["ALL_PROXY"], "socks5://127.0.0.1:6153")
+
+            # Strict proxy URL validation & explicit non-loopback HTTP pops stale ALL_PROXY
+            self.assertFalse(is_valid_proxy_url("http://", allow_socks=True))
+            self.assertFalse(is_valid_proxy_url("http://foo bar:6152", allow_socks=True))
+            self.assertFalse(is_valid_proxy_url("http://127.0.0.1:badport", allow_socks=True))
+            self.assertTrue(is_valid_proxy_url("socks5://127.0.0.1:6153", allow_socks=True))
+
+            sec_exp = RuntimeSecrets(fleet_proxy="http://127.0.0.1:1082", fleet_auto_proxy_port=1082)
+            env_exp = build_proxy_env(sec_exp, {"HTTPS_PROXY": "http://127.0.0.1:9999"})
+            self.assertEqual(env_exp["HTTPS_PROXY"], "http://127.0.0.1:1082")
+            self.assertEqual(env_exp["ALL_PROXY"], "socks5://127.0.0.1:1082")
+
+            sec_remote_http = RuntimeSecrets(fleet_proxy="http://proxy.example.internal:8080", fleet_auto_proxy_port=1082)
+            env_remote = build_proxy_env(sec_remote_http, {"ALL_PROXY": "socks5://127.0.0.1:9999"})
+            self.assertEqual(env_remote["HTTPS_PROXY"], "http://proxy.example.internal:8080")
+            self.assertNotIn("ALL_PROXY", env_remote)
+
+            # fleet_auto_proxy_port=0 disables OS proxy auto-detection cleanly
+            sec_off = RuntimeSecrets(fleet_proxy="", fleet_auto_proxy_port=0)
+            with mock.patch("fleet_hub.config._get_os_proxies", return_value={"https": "http://127.0.0.1:6152"}):
+                self.assertEqual(resolve_effective_proxy(sec_off, {}), ("", False, ""))
+
+            # 3. gflow_wire_probe needs_login cooldown avoids repeating 21s browser launches until Cookies (or Network/Cookies) change or --force
+            gf_prof = root / "gf_profile"
+            (gf_prof / "Default" / "Network").mkdir(parents=True)
+            cookies_db = gf_prof / "Default" / "Network" / "Cookies"
+            cookies_db.write_bytes(b"v1")
+            gw_store = root / "gflow_cookies.json"
+            gf_meta = types.SimpleNamespace(name="default", google_account="carol@example.com", profile_dir=gf_prof)
+
+            with (
+                mock.patch.object(gflow_wire_probe, "COOKIE_CACHE_PATH", gw_store),
+                mock.patch.object(gflow_wire_probe, "_extract_cookies_headless", mock.AsyncMock(return_value=[])) as m_ext,
+                mock.patch.object(gflow_wire_probe, "renew_profile", mock.AsyncMock(return_value=types.SimpleNamespace(renewed=False, result="timeout"))) as m_ren,
+            ):
+                r1 = asyncio.run(gflow_wire_probe._probe_profile(gf_meta))
+                self.assertEqual(r1["status"], "needs_login")
+                self.assertFalse(r1.get("cached", False))
+                self.assertEqual(m_ext.call_count, 1)
+                self.assertEqual(m_ren.call_count, 1)
+
+                # Second call skips Chromium launch immediately due to cooldown
+                r2 = asyncio.run(gflow_wire_probe._probe_profile(gf_meta))
+                self.assertEqual(r2["status"], "needs_login")
+                self.assertTrue(r2.get("cached"))
+                self.assertEqual(m_ext.call_count, 1)
+
+                # Explicit force=True bypasses cooldown
+                r3 = asyncio.run(gflow_wire_probe._probe_profile(gf_meta, force=True))
+                self.assertEqual(r3["status"], "needs_login")
+                self.assertEqual(m_ext.call_count, 2)
+
+                # Modifying Network/Cookies file invalidates cooldown automatically
+                cookies_db.write_bytes(b"v2-updated-session")
+                r4 = asyncio.run(gflow_wire_probe._probe_profile(gf_meta))
+                self.assertEqual(r4["status"], "needs_login")
+                self.assertEqual(m_ext.call_count, 3)
+
+            # 4. Cockpit HTML displays Hero Gauge badge, refreshed_at, awaiting_count, and 60s auto-refresh poller
+            ai_hub = root / "AI-Projects"
+            ai_hub.mkdir()
+            page = render_cockpit_page(
+                runtime=RuntimeSecrets(),
+                csrf_token="csrf-fresh",
+                awaiting=[],
+                others=[],
+                pools=cards,
+                advisor=[],
+                bridges=[],
+                repos=[],
+                refreshed_at="2026-12-02T23:20:15+08:00",
+                privacy=True,
+                lang="zh",
+            )
+            self.assertIn("gauge-head", page)
+            self.assertIn("官方云端 API (antigravity-usage)", page)
+            self.assertIn("更新于 23:20:15", page)
+            self.assertIn("initAutoRefresh", page)
+            self.assertIn("INITIAL_STATE_SIG", page)
+            self.assertIn("awaiting_count", page)
+
+            noproxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with mock.patch("fleet_hub.cockpit.load_secrets", return_value=RuntimeSecrets()):
+                c = CockpitServer(db, ai_hub, port=0)
+                port = c.server.server_address[1]
+                t = threading.Thread(target=c.serve_forever, daemon=True)
+                t.start()
+                try:
+                    fake_snap = {
+                        "pools": cards,
+                        "advisor": [],
+                        "routing": None,
+                        "bridges": [],
+                        "lens": None,
+                        "capabilities": {"wakeup_cli": True, "gcp_sync_cli": True},
+                        "refreshed_at": "2026-12-02T23:20:15+08:00",
+                    }
+                    with mock.patch("fleet_hub.cockpit.collect_cockpit_snapshot", return_value=fake_snap) as m_snap:
+                        with noproxy.open(f"http://127.0.0.1:{port}/api/state", timeout=5) as resp:
+                            st = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(st.get("refreshed_at"), "2026-12-02T23:20:15+08:00")
+                            self.assertEqual(st.get("awaiting_count"), 0)
+                        req_rt = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/refresh-telemetry",
+                            data=json.dumps({"csrf": c.csrf_token}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with noproxy.open(req_rt, timeout=5) as r_rt:
+                            self.assertTrue(json.loads(r_rt.read().decode("utf-8"))["ok"])
+                        self.assertTrue(any(call.kwargs.get("bypass_probe_cooldown") is True for call in m_snap.call_args_list))
+                finally:
+                    c.shutdown()
+                    t.join(timeout=2)
 
 
 if __name__ == "__main__":

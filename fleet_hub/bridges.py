@@ -6,7 +6,6 @@ import concurrent.futures
 import json
 import os
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -15,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .agy_quota_probe import discover_daemon_endpoints
-from .config import HUB_ROOT, RuntimeSecrets, redact_path, resolve_tool_bin, wrap_cmd
+from .config import HUB_ROOT, RuntimeSecrets, build_proxy_env, load_secrets, redact_path, resolve_tool_bin, wrap_cmd
 
 _BRIDGE_LOCK = threading.Lock()
 _BRIDGE_TS = 0.0
@@ -134,6 +133,7 @@ def probe_agent_desktop() -> dict[str, Any]:
     try:
         proc = subprocess.run(
             wrap_cmd([str(ad_bin), "status"]),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
@@ -310,9 +310,11 @@ def run_wakeup_trigger() -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             wrap_cmd([str(au_bin), "wakeup"]),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=20,
+            env=build_proxy_env(load_secrets(), os.environ),
         )
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode == 0:
@@ -330,24 +332,8 @@ def _starred_api_path(repository: str) -> str | None:
 
 
 def _gh_env(secrets: RuntimeSecrets) -> dict[str, str]:
-    env = dict(os.environ)
+    env = build_proxy_env(secrets, os.environ)
     env["GH_PROMPT_DISABLED"] = "1"
-    explicit = bool(secrets.fleet_proxy)
-    proxy = secrets.fleet_proxy
-    if not proxy and secrets.fleet_auto_proxy_port > 0 and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
-        try:
-            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.3):
-                proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
-        except OSError:
-            proxy = ""
-    if proxy:
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            if explicit:
-                env[k] = proxy
-            else:
-                env.setdefault(k, proxy)
-    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
-    env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -13,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import mask_email, resolve_tool_bin, wrap_cmd
+from .config import build_proxy_env, load_secrets, mask_email, resolve_tool_bin, wrap_cmd
 from .db import FleetDB, now_iso
 
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -369,6 +370,29 @@ def _merge_pool_summary(
     return out
 
 
+def _summarize_model_records(models: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not models:
+        return None
+    min_pct = min(m["remaining_pct"] for m in models)
+    rep = min(models, key=lambda m: (m["remaining_pct"], m["hours_left"] if m["hours_left"] is not None else 9999.0))
+    # Unique short model family prefixes for compact display, keeping active models first
+    ordered_models = [m for m in models if not m.get("leaving")] + [m for m in models if m.get("leaving")]
+    families: list[str] = []
+    for m in ordered_models:
+        base = m["label"].split("(", 1)[0].strip()
+        if base and base not in families:
+            families.append(base)
+    return {
+        "remaining_pct": round(min_pct, 1),
+        "reset_time": rep["reset_time"],
+        "reset_text": rep["reset_text"],
+        "hours_left": rep["hours_left"],
+        "is_rolling_5h": bool(rep["hours_left"] is not None and rep["hours_left"] <= 8.5),
+        "families": families[:5],
+        "model_count": len(models),
+    }
+
+
 def parse_user_status_snapshot(
     user_status: dict[str, Any],
     ls_version: str = "",
@@ -394,9 +418,21 @@ def parse_user_status_snapshot(
             rem = 0.0
         if rem is None:
             continue
-        pct = max(0.0, min(100.0, float(rem) * 100.0))
+        try:
+            rem_f = float(rem)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(rem_f):
+            continue
+        pct = max(0.0, min(100.0, rem_f * 100.0))
         leaving = str(item.get("tagTitle") or "").strip().lower() == "leaving soon"
-        reset_text, _, hours_left, _ = _format_countdown_bilingual(reset_time, pct=round(pct, 1))
+        _, hours_guess = _format_countdown(reset_time) if reset_time else ("", None)
+        is_claude = _is_claude_or_oss_bucket(label, hours_guess)
+        reset_text, _, hours_left, _ = _format_countdown_bilingual(
+            reset_time,
+            window_kind="5h" if is_claude else "weekly",
+            pct=round(pct, 1),
+        )
         rec = {
             "label": label,
             "remaining_pct": round(pct, 2),
@@ -405,46 +441,137 @@ def parse_user_status_snapshot(
             "hours_left": hours_left,
             "leaving": leaving,
         }
-        if _is_claude_or_oss_bucket(label, hours_left):
+        if is_claude:
             rolling_models.append(rec)
         else:
             gemini_models.append(rec)
 
-    def _summarize(models: list[dict[str, Any]]) -> dict[str, Any] | None:
-        if not models:
-            return None
-        min_pct = min(m["remaining_pct"] for m in models)
-        rep = min(models, key=lambda m: (m["remaining_pct"], m["hours_left"] or 9999.0))
-        # Unique short model family prefixes for compact display, keeping active models first
-        ordered_models = [m for m in models if not m.get("leaving")] + [m for m in models if m.get("leaving")]
-        families: list[str] = []
-        for m in ordered_models:
-            base = m["label"].split("(", 1)[0].strip()
-            if base and base not in families:
-                families.append(base)
-        return {
-            "remaining_pct": round(min_pct, 1),
-            "reset_time": rep["reset_time"],
-            "reset_text": rep["reset_text"],
-            "hours_left": rep["hours_left"],
-            "is_rolling_5h": bool(rep["hours_left"] is not None and rep["hours_left"] <= 8.5),
-            "families": families[:5],
-            "model_count": len(models),
-        }
-
     summary_parsed = parse_quota_summary_payload(quota_summary)
-    gemini_merged = _merge_pool_summary(_summarize(gemini_models), summary_parsed.get("gemini"), "weekly")
-    claude_merged = _merge_pool_summary(_summarize(rolling_models), summary_parsed.get("claude"), "5h")
+    gemini_merged = _merge_pool_summary(_summarize_model_records(gemini_models), summary_parsed.get("gemini"), "weekly")
+    claude_merged = _merge_pool_summary(_summarize_model_records(rolling_models), summary_parsed.get("claude"), "5h")
 
     return {
         "email": email,
         "tier": tier_name,
         "plan_name": plan_name,
         "ls_version": ls_version,
+        "source": "local_ls",
         "fetched_at": now_iso(),
         "gemini_weekly": gemini_merged,
         "claude_rolling_5h": claude_merged,
     }
+
+
+def parse_antigravity_usage_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize `antigravity-usage quota --json` Cloud Code API payload into Gemini & Claude buckets."""
+    if not isinstance(payload, dict):
+        return None
+    models_raw = payload.get("models")
+    if not isinstance(models_raw, list):
+        return None
+
+    gemini_models: list[dict[str, Any]] = []
+    rolling_models: list[dict[str, Any]] = []
+    for item in models_raw:
+        if not isinstance(item, dict) or item.get("isAutocompleteOnly"):
+            continue
+        label = str(item.get("label") or item.get("displayName") or item.get("modelId") or "").strip()
+        if not label:
+            continue
+        reset_time = str(item.get("resetTime") or "").strip()
+        rem = item.get("remainingPercentage")
+        if rem is None and (item.get("isExhausted") or reset_time):
+            rem = 0.0
+        if rem is None:
+            continue
+        try:
+            val = float(rem)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val):
+            continue
+        pct = max(0.0, min(100.0, val * 100.0 if 0.0 <= val <= 1.0 else val))
+        _, hours_guess = _format_countdown(reset_time) if reset_time else ("", None)
+        is_claude = _is_claude_or_oss_bucket(label, hours_guess)
+        reset_text, _, hours_left, _ = _format_countdown_bilingual(
+            reset_time,
+            window_kind="5h" if is_claude else "weekly",
+            pct=round(pct, 1),
+        )
+        rec = {
+            "label": label,
+            "remaining_pct": round(pct, 2),
+            "reset_time": reset_time,
+            "reset_text": reset_text,
+            "hours_left": hours_left,
+            "leaving": False,
+        }
+        if is_claude:
+            rolling_models.append(rec)
+        else:
+            gemini_models.append(rec)
+
+    gemini_merged = _merge_pool_summary(_summarize_model_records(gemini_models), None, "weekly")
+    claude_merged = _merge_pool_summary(_summarize_model_records(rolling_models), None, "5h")
+    if gemini_merged is None and claude_merged is None:
+        return None
+
+    plan_type = str(payload.get("planType") or "").strip()
+    return {
+        "email": str(payload.get("email") or ""),
+        "tier": plan_type or "Antigravity",
+        "plan_name": plan_type,
+        "ls_version": "",
+        "source": "cloud_api",
+        "fetched_at": now_iso(),
+        "gemini_weekly": gemini_merged,
+        "claude_rolling_5h": claude_merged,
+    }
+
+
+def _extract_json_dict(stdout: str) -> dict[str, Any] | None:
+    if not stdout or "{" not in stdout:
+        return None
+    idx = stdout.find("{")
+    try:
+        parsed = json.loads(stdout[idx:])
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    pos = idx
+    while pos >= 0:
+        try:
+            obj, _ = decoder.raw_decode(stdout, pos)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = stdout.find("{", pos + 1)
+    return None
+
+
+def fetch_quota_via_antigravity_usage(timeout: float = 12.0) -> dict[str, Any] | None:
+    """Fallback headless quota fetch via `antigravity-usage quota --json --refresh --method google`."""
+    cli = resolve_tool_bin("antigravity-usage")
+    if cli is None:
+        return None
+    try:
+        proc = subprocess.run(
+            wrap_cmd([str(cli), "quota", "--json", "--refresh", "--method", "google"]),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=build_proxy_env(load_secrets(), os.environ),
+        )
+        if proc.returncode != 0:
+            return None
+        payload = _extract_json_dict(proc.stdout)
+        return parse_antigravity_usage_payload(payload) if payload is not None else None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
 
 
 def fetch_agy_lens_summary(timeout: float = 3.5) -> dict[str, Any] | None:
@@ -455,6 +582,7 @@ def fetch_agy_lens_summary(timeout: float = 3.5) -> dict[str, Any] | None:
     try:
         proc = subprocess.run(
             wrap_cmd([str(cli), "--json"]),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -545,9 +673,17 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
         raw_sum = fetch_quota_summary_from_ls(base_url, csrf)
         if raw_us or raw_sum:
             snap = parse_user_status_snapshot(raw_us or {}, ls_version=ver, quota_summary=raw_sum)
+            snap["source"] = "local_ls"
             db.set_meta("telemetry_agy_quota_json", json.dumps(snap, ensure_ascii=False))
             live_ok = True
             break
+
+    if snap is None:
+        cloud_snap = fetch_quota_via_antigravity_usage()
+        if cloud_snap is not None:
+            db.set_meta("telemetry_agy_quota_json", json.dumps(cloud_snap, ensure_ascii=False))
+            snap = cloud_snap
+            live_ok = True
 
     if snap is None:
         cached = db.get_meta("telemetry_agy_quota_json", "")
@@ -605,8 +741,15 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
     email_disp = mask_email(str(snap.get("email") or ""), privacy=privacy)
     ver_disp = f" v{snap['ls_version']}" if snap.get("ls_version") else ""
     fetched_short = str(snap.get("fetched_at") or "")[:16]
-    source_badge = f"🟢 官方直连{ver_disp}" if live_ok else f"🟡 离线快照 ({fetched_short}) · 需打开 Antigravity"
-    source_badge_en = f"🟢 Live LS RPC{ver_disp}" if live_ok else f"🟡 Offline Snapshot ({fetched_short}) · Open Antigravity"
+    if live_ok and snap.get("source") == "cloud_api":
+        source_badge = "🟢 官方云端 API (antigravity-usage)"
+        source_badge_en = "🟢 Live Cloud API (antigravity-usage)"
+    elif live_ok:
+        source_badge = f"🟢 官方直连{ver_disp}"
+        source_badge_en = f"🟢 Live LS RPC{ver_disp}"
+    else:
+        source_badge = f"🟡 离线快照 ({fetched_short}) · 打开 Antigravity 或运行 antigravity-usage login"
+        source_badge_en = f"🟡 Offline Snapshot ({fetched_short}) · Open Antigravity or run antigravity-usage login"
     lens_tail = ""
     lens_tail_en = ""
     if lens_stats and lens_stats.get("d7_usd", 0) > 0:
@@ -636,6 +779,10 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                 "hours_left": wwk_card["hours_left"],
                 "idle_unstarted": wwk_card["idle_unstarted"],
             }
+            rep_win = w5_card if float(w5_card["pct"]) <= float(wwk_card["pct"]) else wwk_card
+            gw_meta["reset_text"] = rep_win["reset"]
+            gw_meta["reset_text_en"] = rep_win["reset_en"]
+            gw_meta["hours_left"] = rep_win["hours_left"]
             rem5 = float(w5_card["pct"])
             remw = float(wwk_card["pct"])
             eff_rem = min(rem5, remw)
@@ -728,6 +875,10 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                 "hours_left": wwk_card["hours_left"],
                 "idle_unstarted": wwk_card["idle_unstarted"],
             }
+            rep_c5_win = w5_card if float(w5_card["pct"]) <= float(wwk_card["pct"]) else wwk_card
+            c5_meta["reset_text"] = rep_c5_win["reset"]
+            c5_meta["reset_text_en"] = rep_c5_win["reset_en"]
+            c5_meta["hours_left"] = rep_c5_win["hours_left"]
             rem5 = float(w5_card["pct"])
             remw = float(wwk_card["pct"])
             eff_rem = min(rem5, remw)
@@ -793,4 +944,5 @@ def probe_antigravity_quotas(db: FleetDB, privacy: bool = False) -> tuple[list[d
                 }
             )
 
-    return cards, {"live": live_ok, "snapshot": snap, "lens": lens_stats}
+    source_kind = str(snap.get("source") or "local_ls") if live_ok else "offline_cache"
+    return cards, {"live": live_ok, "source": source_kind, "snapshot": snap, "lens": lens_stats}

@@ -104,7 +104,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_refresh_telemetry(_args: argparse.Namespace) -> int:
     ai_hub = detect_ai_hub()
     db = FleetDB()
-    snap = collect_cockpit_snapshot(db, ai_hub, force=True)
+    snap = collect_cockpit_snapshot(db, ai_hub, force=True, bypass_probe_cooldown=True)
     print(json.dumps(snap, ensure_ascii=False, indent=2))
     return 0
 

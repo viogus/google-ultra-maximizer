@@ -23,6 +23,7 @@ from .cockpit_ui import render_cockpit_page, render_login_page
 from .config import (
     RuntimeSecrets,
     has_disallowed_control_chars,
+    is_valid_proxy_url,
     load_secrets,
     redact_path,
     redact_text_privacy,
@@ -623,12 +624,14 @@ class CockpitServer:
                         200,
                         {
                             "tasks": tasks,
+                            "awaiting_count": len(cockpit.db.list_tasks(status="AWAITING_APPROVAL", limit=20)),
                             "pools": snap["pools"],
                             "advisor": snap["advisor"],
                             "routing": snap.get("routing"),
                             "bridges": snap["bridges"],
                             "lens": snap["lens"],
                             "capabilities": snap.get("capabilities"),
+                            "refreshed_at": snap.get("refreshed_at") or "",
                             "repos": repos,
                             "events": events,
                         },
@@ -822,7 +825,12 @@ class CockpitServer:
 
                 if parsed.path == "/api/refresh-telemetry":
                     invalidate_telemetry_cache()
-                    collect_cockpit_snapshot(cockpit.db, cockpit.ai_hub, force=True)
+                    collect_cockpit_snapshot(
+                        cockpit.db,
+                        cockpit.ai_hub,
+                        force=True,
+                        bypass_probe_cooldown=True,
+                    )
                     if is_json:
                         self._send_json(200, {"ok": True, "message": "实时探针已刷新"})
                     else:
@@ -940,8 +948,8 @@ class CockpitServer:
                     return False, f"{key} 不允许包含换行或控制字符"
                 if key == "GEMINI_TRIAGE_MODEL" and raw_text and not _MODEL_NAME_RE.fullmatch(raw_text):
                     return False, "GEMINI_TRIAGE_MODEL 格式非法"
-                if key == "FLEET_PROXY" and raw_text and not raw_text.startswith(("http://", "https://", "socks5://")):
-                    return False, "FLEET_PROXY 必须以 http://、https:// 或 socks5:// 开头"
+                if key == "FLEET_PROXY" and raw_text and not is_valid_proxy_url(raw_text, allow_socks=True):
+                    return False, "FLEET_PROXY 必须是合法代理 URL（http://、https:// 或 socks5://host:port）"
                 patch[key] = raw_text
 
         for key in SECRET_SETTINGS:
@@ -971,7 +979,7 @@ class CockpitServer:
         self.db.sync_pool_budget("colab_cu", updated.colab_monthly_cu)
         self.db.sync_pool_budget("flow_credits", updated.flow_monthly_credits)
         invalidate_telemetry_cache()
-        collect_cockpit_snapshot(self.db, self.ai_hub, force=True)
+        collect_cockpit_snapshot(self.db, self.ai_hub, force=True, bypass_probe_cooldown=True)
         return True, f"配置已保存并热生效（本月 API 赠金总额: ${updated.paid_api_monthly_usd:g}，外部已用校准: ${updated.paid_api_external_used_usd:g}）"
 
     def render_html(
@@ -1000,6 +1008,7 @@ class CockpitServer:
             lens=snap.get("lens"),
             bridges=snap["bridges"],
             capabilities=snap.get("capabilities"),
+            refreshed_at=str(snap.get("refreshed_at") or ""),
             repos=repos,
             msg=msg,
             ok_flag=ok_flag,

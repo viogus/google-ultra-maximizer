@@ -6,13 +6,12 @@ import json
 import os
 import re
 import shutil
-import socket
 import urllib.error
 import urllib.request
 from datetime import datetime
 from typing import Any
 
-from .config import RuntimeSecrets
+from .config import RuntimeSecrets, resolve_effective_proxy
 from .db import FleetDB
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -76,13 +75,7 @@ def rule_based_triage(project: str, title: str, raw_markdown: str, context_md: s
 
 
 def _build_triage_opener(secrets: RuntimeSecrets) -> urllib.request.OpenerDirector:
-    proxy = secrets.fleet_proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
-    if not proxy and secrets.fleet_auto_proxy_port > 0:
-        try:
-            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.3):
-                proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
-        except OSError:
-            proxy = ""
+    proxy = resolve_effective_proxy(secrets)[0]
     if proxy:
         return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     return urllib.request.build_opener()

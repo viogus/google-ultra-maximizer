@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import json
@@ -38,6 +39,8 @@ except ImportError as exc:
     httpx = None  # type: ignore[assignment]
     profile_store = None  # type: ignore[assignment]
     flow_wire = None  # type: ignore[assignment]
+    renew_profile = None  # type: ignore[assignment]
+    ProfileLease = None  # type: ignore[assignment,misc]
     CreditsInfo = Any  # type: ignore[assignment,misc]
 
     class ProfileLockedError(Exception):
@@ -171,6 +174,52 @@ def _clear_cookies(profile_name: str) -> None:
         COOKIE_CACHE_PATH.unlink(missing_ok=True)
 
 
+_NEEDS_LOGIN_COOLDOWN_SEC = 900.0
+
+
+def _profile_cookie_sig(profile_dir: Path) -> str:
+    """Return a cheap change fingerprint for Chromium's Cookies file so re-login invalidates cooldown."""
+    for rel in (Path("Default") / "Network" / "Cookies", Path("Default") / "Cookies", Path("Cookies")):
+        cand = profile_dir / rel
+        try:
+            st = cand.stat()
+        except OSError:
+            continue
+        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+        return f"{mtime_ns}:{st.st_size}"
+    return ""
+
+
+def _is_needs_login_cooldown(profile_name: str, cookie_sig: str) -> bool:
+    raw = _read_cookie_store()
+    profiles = raw.get("profiles")
+    if not isinstance(profiles, dict):
+        return False
+    entry = profiles.get(profile_name)
+    if not isinstance(entry, dict):
+        return False
+    until = entry.get("needs_login_until")
+    saved_sig = str(entry.get("cookie_sig") or "")
+    if not isinstance(until, (int, float)) or time.time() >= float(until):
+        return False
+    return saved_sig == cookie_sig
+
+
+def _save_needs_login_cooldown(
+    profile_name: str,
+    cookie_sig: str,
+    ttl_sec: float = _NEEDS_LOGIN_COOLDOWN_SEC,
+) -> None:
+    raw = _read_cookie_store()
+    profiles = dict(raw.get("profiles")) if isinstance(raw.get("profiles"), dict) else {}
+    profiles[profile_name] = {
+        "pairs": [],
+        "needs_login_until": time.time() + max(0.0, float(ttl_sec)),
+        "cookie_sig": cookie_sig,
+    }
+    _write_cookie_store(profiles)
+
+
 async def _extract_cookies_headless(profile_dir: Path, profile_name: str = "default") -> list[list[str]]:
     """Extract flow.google.com cookies via strictly headless Chrome matching gflow-cli's cookie store."""
     from playwright.async_api import async_playwright
@@ -278,12 +327,16 @@ def select_candidate_profiles(explicit_profile: str | None = None, store: Any = 
     return all_profiles
 
 
-async def _probe_profile(meta: Any) -> dict[str, Any]:
+async def _probe_profile(meta: Any, force: bool = False) -> dict[str, Any]:
     """Probe one gflow profile with cached wire -> headless cookie refresh -> headless renew."""
     email = getattr(meta, "google_account", None) or profile_store.read_account_file(meta.profile_dir) or ""
+    cookie_sig = _profile_cookie_sig(meta.profile_dir)
 
     # 1. Pure-HTTPS read using cached cookies (zero browser launch, zero profile lock)
     pairs = _load_cookies(meta.name)
+    if not force and not pairs and _is_needs_login_cooldown(meta.name, cookie_sig):
+        return {"status": "needs_login", "profile": meta.name, "reason": "session_expired", "cached": True}
+
     if pairs:
         try:
             info = await _query_nzlxg(meta.profile_dir, pairs)
@@ -350,11 +403,15 @@ async def _probe_profile(meta: Any) -> dict[str, Any]:
             except Exception:
                 pass
 
-    _clear_cookies(meta.name)
+    _save_needs_login_cooldown(meta.name, _profile_cookie_sig(meta.profile_dir))
     return {"status": "needs_login", "profile": meta.name, "reason": "session_expired"}
 
 
-async def main() -> int:
+async def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Silent Flow Credits Wire Probe")
+    parser.add_argument("--force", action="store_true", help="Bypass needs_login cooldown cache")
+    args = parser.parse_args(argv)
+
     if _GFLOW_IMPORT_ERROR is not None:
         print(json.dumps({"status": "error", "reason": f"gflow_cli_unavailable: {_GFLOW_IMPORT_ERROR}"}))
         return 0
@@ -366,7 +423,7 @@ async def main() -> int:
 
     saw_busy = False
     for meta in candidates:
-        res = await _probe_profile(meta)
+        res = await _probe_profile(meta, force=args.force)
         if res.get("status") == "ok":
             print(json.dumps(res, ensure_ascii=False))
             return 0

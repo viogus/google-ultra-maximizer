@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -20,7 +19,7 @@ from typing import Any
 
 from . import __version__
 from .bridges import resolve_github_repo
-from .config import HUB_ROOT, RuntimeSecrets, wrap_cmd
+from .config import HUB_ROOT, RuntimeSecrets, build_proxy_env, resolve_effective_proxy, wrap_cmd
 from .db import FleetDB, now_iso
 from .service_manager import SYSTEMD_UNIT_NAME, _detect_macos_plist, manage_service
 
@@ -48,14 +47,7 @@ def parse_semver(version_str: str) -> tuple[int, ...]:
 
 
 def _proxy_url(secrets: RuntimeSecrets) -> str:
-    proxy = secrets.fleet_proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
-    if not proxy and secrets.fleet_auto_proxy_port > 0:
-        try:
-            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.3):
-                proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
-        except OSError:
-            proxy = ""
-    return proxy
+    return resolve_effective_proxy(secrets)[0]
 
 
 def _build_opener(secrets: RuntimeSecrets) -> urllib.request.OpenerDirector:
@@ -66,18 +58,8 @@ def _build_opener(secrets: RuntimeSecrets) -> urllib.request.OpenerDirector:
 
 
 def _git_env(secrets: RuntimeSecrets) -> dict[str, str]:
-    env = dict(os.environ)
+    env = build_proxy_env(secrets, os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    explicit = bool(secrets.fleet_proxy)
-    proxy = _proxy_url(secrets)
-    if proxy:
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            if explicit:
-                env[k] = proxy
-            else:
-                env.setdefault(k, proxy)
-    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
-    env.setdefault("no_proxy", "127.0.0.1,localhost")
     return env
 
 

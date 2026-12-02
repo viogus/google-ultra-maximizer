@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import re
 import secrets as _secrets
 import shutil
+import socket
+import sys
 import threading
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_VALID_PROXY_PREFIXES = ("http://", "https://", "socks5://")
 _SECRETS_WRITE_LOCK = threading.Lock()
 
 
@@ -333,6 +339,130 @@ def save_settings_patch(updates: dict[str, str], secrets_path: Path = SECRETS_EN
         body = "\n".join(new_lines).rstrip("\n")
         write_private_text(secrets_path, (body + "\n") if body else "")
     return secrets_path
+
+
+def is_valid_proxy_url(val: str, *, allow_socks: bool = True) -> bool:
+    """Validate an outbound proxy URL without allowing whitespace, control chars, or malformed host/port."""
+    cleaned = str(val or "").strip()
+    if not cleaned or has_disallowed_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+        return False
+    schemes = ("http", "https", "socks5") if allow_socks else ("http", "https")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in schemes or not parsed.hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
+
+
+def _get_os_proxies() -> dict[str, str]:
+    """Read OS-level proxy settings directly so ambient NO_PROXY/ALL_PROXY never shadows SystemConfiguration."""
+    try:
+        if sys.platform == "darwin" and hasattr(urllib.request, "getproxies_macosx_sysconf"):
+            res = urllib.request.getproxies_macosx_sysconf()
+            return dict(res) if isinstance(res, Mapping) else {}
+        if sys.platform == "win32" and hasattr(urllib.request, "getproxies_registry"):
+            res = urllib.request.getproxies_registry()
+            return dict(res) if isinstance(res, Mapping) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _normalize_socks_proxy(raw_val: str) -> str:
+    cleaned = str(raw_val or "").strip()
+    if cleaned.lower().startswith("socks://"):
+        cleaned = "socks5://" + cleaned[len("socks://") :]
+    if is_valid_proxy_url(cleaned, allow_socks=True) and cleaned.lower().startswith("socks5://"):
+        return cleaned
+    return ""
+
+
+def resolve_effective_proxy(
+    secrets: RuntimeSecrets,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[str, bool, str]:
+    """Resolve outbound proxy as (http_proxy_url, is_explicit, socks_url).
+
+    Index 0 is strictly http:// or https:// (safe for urllib.request.ProxyHandler).
+    Index 2 carries optional socks5:// URL without inventing SOCKS5 on HTTP-only OS proxies.
+    """
+    explicit_proxy = str(secrets.fleet_proxy or "").strip()
+    if explicit_proxy:
+        if not is_valid_proxy_url(explicit_proxy, allow_socks=True):
+            return "", False, ""
+        if explicit_proxy.lower().startswith("socks5://"):
+            return "", True, explicit_proxy
+        parsed = urllib.parse.urlsplit(explicit_proxy)
+        socks_url = ""
+        if parsed.scheme.lower() == "http" and parsed.hostname == "127.0.0.1" and parsed.port is not None:
+            socks_url = f"socks5://127.0.0.1:{parsed.port}"
+        return explicit_proxy, True, socks_url
+
+    env_map = os.environ if base_env is None else base_env
+    env_http = ""
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        cand = str(env_map.get(key) or "").strip()
+        if is_valid_proxy_url(cand, allow_socks=False):
+            env_http = cand
+            break
+    env_socks = ""
+    for key in ("ALL_PROXY", "all_proxy"):
+        cand = _normalize_socks_proxy(str(env_map.get(key) or ""))
+        if cand:
+            env_socks = cand
+            break
+    if env_http or env_socks:
+        return env_http, False, env_socks
+
+    if secrets.fleet_auto_proxy_port > 0:
+        sys_proxies = _get_os_proxies()
+        if isinstance(sys_proxies, Mapping):
+            raw_http = str(sys_proxies.get("https") or sys_proxies.get("http") or "").strip()
+            http_cand = raw_http if is_valid_proxy_url(raw_http, allow_socks=False) else ""
+            socks_cand = _normalize_socks_proxy(str(sys_proxies.get("socks5") or sys_proxies.get("socks") or ""))
+            if http_cand or socks_cand:
+                return http_cand, False, socks_cand
+
+        try:
+            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.35):
+                auto_http = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
+                return auto_http, False, f"socks5://127.0.0.1:{secrets.fleet_auto_proxy_port}"
+        except OSError:
+            pass
+
+    return "", False, ""
+
+
+def build_proxy_env(secrets: RuntimeSecrets, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return subprocess environment populated with resolved outbound proxy and local loopback exemptions."""
+    env = dict(os.environ if base_env is None else base_env)
+    proxy, explicit, socks_url = resolve_effective_proxy(secrets, env)
+    if explicit:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            if proxy:
+                env[k] = proxy
+            else:
+                env.pop(k, None)
+        for k in ("ALL_PROXY", "all_proxy"):
+            if socks_url:
+                env[k] = socks_url
+            else:
+                env.pop(k, None)
+    else:
+        if proxy:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env.setdefault(k, proxy)
+        if socks_url:
+            for k in ("ALL_PROXY", "all_proxy"):
+                env.setdefault(k, socks_url)
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    env.setdefault("no_proxy", "127.0.0.1,localhost")
+    return env
 
 
 def mask_email(email: str, privacy: bool = False) -> str:

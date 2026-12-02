@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets as _secrets
-import socket
 import subprocess
 import tempfile
 import urllib.error
@@ -14,7 +13,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import RuntimeSecrets, resolve_tool_bin, wrap_cmd
+from .config import RuntimeSecrets, build_proxy_env, resolve_effective_proxy, resolve_tool_bin, wrap_cmd
 from .db import FleetDB
 
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
@@ -49,29 +48,11 @@ _TG_CHAT_RE = re.compile(r"^(?:-?\d+|@[A-Za-z0-9_]{5,})$")
 
 
 def _resolved_proxy(secrets: RuntimeSecrets) -> str:
-    proxy = secrets.fleet_proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
-    if not proxy and secrets.fleet_auto_proxy_port > 0:
-        try:
-            with socket.create_connection(("127.0.0.1", secrets.fleet_auto_proxy_port), timeout=0.3):
-                proxy = f"http://127.0.0.1:{secrets.fleet_auto_proxy_port}"
-        except OSError:
-            proxy = ""
-    return proxy
+    return resolve_effective_proxy(secrets)[0]
 
 
 def _proxy_env(secrets: RuntimeSecrets) -> dict[str, str]:
-    env = dict(os.environ)
-    explicit = bool(secrets.fleet_proxy)
-    proxy = _resolved_proxy(secrets)
-    if proxy:
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            if explicit:
-                env[k] = proxy
-            else:
-                env.setdefault(k, proxy)
-    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
-    env.setdefault("no_proxy", "127.0.0.1,localhost")
-    return env
+    return build_proxy_env(secrets, os.environ)
 
 
 def _safe_notify_urls(urls: list[str]) -> list[str]:

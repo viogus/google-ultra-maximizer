@@ -13,7 +13,7 @@ from .bridges import GITHUB_REPO_URL
 from .config import RuntimeSecrets, redact_path
 
 _JS_PLACEHOLDER_RE = re.compile(
-    r"__(?:LOCAL_PAID_USD|COPIED_LABEL|COPY_LABEL|COPY_ERR_LABEL|CSRF_TOKEN|GITHUB_REPO_URL|APP_VERSION|STAR_I18N|UPDATE_I18N|PAGE_LANG|AUTO_STAR_PROBE)__"
+    r"__(?:LOCAL_PAID_USD|COPIED_LABEL|COPY_LABEL|COPY_ERR_LABEL|CSRF_TOKEN|GITHUB_REPO_URL|APP_VERSION|STAR_I18N|UPDATE_I18N|PAGE_LANG|AUTO_STAR_PROBE|INITIAL_STATE_SIG|STATE_QUERY)__"
 )
 
 
@@ -671,7 +671,15 @@ _CSS_BLOCK = """
   }
   .gauge-svg { width: 92px; height: 92px; flex-shrink: 0; }
   .gauge-info { min-width: 0; flex: 1; }
-  .gauge-name { font-size: 13.5px; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+  .gauge-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 5px;
+  }
+  .gauge-name { font-size: 13.5px; font-weight: 700; color: var(--ink); margin-bottom: 0; }
   .quota-windows { display: flex; flex-direction: column; gap: 5px; }
   .quota-win { font-size: 11.5px; line-height: 1.35; }
   .quota-win-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
@@ -1130,6 +1138,8 @@ const STAR_I18N = __STAR_I18N__;
 const UPDATE_I18N = __UPDATE_I18N__;
 const PAGE_LANG = __PAGE_LANG__;
 const AUTO_STAR_PROBE = __AUTO_STAR_PROBE__;
+const INITIAL_STATE_SIG = __INITIAL_STATE_SIG__;
+const STATE_QUERY = __STATE_QUERY__;
 
 function _sysScheme() {
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -1985,12 +1995,78 @@ async function runSelfUpdate() {
     })
     .catch(() => undefined);
 })();
+
+(function initAutoRefresh() {
+  if (typeof INITIAL_STATE_SIG !== 'string' || !INITIAL_STATE_SIG) return;
+  const isEditing = () => {
+    const dlg = document.getElementById('settingsModal');
+    if (dlg && dlg.open) return true;
+    const active = document.activeElement;
+    return !!(active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable));
+  };
+  const computeSig = (data) => {
+    const pools = Array.isArray(data && data.pools) ? data.pools : [];
+    const compact = pools.map((p) => [
+      String((p && p.pool) || ''),
+      String((p && p.primary) || ''),
+      String((p && p.badge) || ''),
+      (Array.isArray(p && p.windows) ? p.windows : []).map((w) => [
+        String((w && w.kind) || ''),
+        w && typeof w.pct === 'number' ? w.pct.toFixed(1) : '',
+        String((w && w.reset) || ''),
+      ]),
+    ]);
+    const tasks = Array.isArray(data && data.tasks) ? data.tasks : [];
+    const awaiting = typeof (data && data.awaiting_count) === 'number'
+      ? data.awaiting_count
+      : tasks.filter((tk) => tk && tk.status === 'AWAITING_APPROVAL').length;
+    return JSON.stringify([compact, awaiting]);
+  };
+  setInterval(async () => {
+    if (document.visibilityState !== 'visible' || isEditing()) return;
+    try {
+      const resp = await fetch('/api/state' + STATE_QUERY, { cache: 'no-store' });
+      if (resp.status === 401) { window.location.href = '/login'; return; }
+      if (!resp.ok) return;
+      const data = await resp.json().catch(() => null);
+      if (!data) return;
+      if (computeSig(data) !== INITIAL_STATE_SIG) {
+        window.location.reload();
+      }
+    } catch (e) {}
+  }, 60000);
+})();
 """
+
+
+def _cockpit_state_sig(pools: list[dict[str, Any]], awaiting_count: int) -> str:
+    compact = [
+        [
+            str(p.get("pool") or ""),
+            str(p.get("primary") or ""),
+            str(p.get("badge") or ""),
+            [
+                [
+                    str(w.get("kind") or ""),
+                    f"{float(w['pct']):.1f}" if isinstance(w.get("pct"), (int, float)) else "",
+                    str(w.get("reset") or ""),
+                ]
+                for w in (p.get("windows") or [])
+                if isinstance(w, dict)
+            ],
+        ]
+        for p in pools
+        if isinstance(p, dict)
+    ]
+    return json.dumps([compact, int(awaiting_count)], ensure_ascii=False, separators=(",", ":"))
 
 
 def _render_gauge_panel(pool: dict[str, Any], is_en: bool) -> str:
     pool_id = str(pool.get("pool") or "")
     title = _pick_lang(pool, "title", is_en)
+    badge = _clean_badge(_pick_lang(pool, "badge", is_en))
+    tone = html.escape(str(pool.get("badge_tone") or "muted"))
+    badge_html = f'<span class="source-badge {tone}">{html.escape(badge)}</span>' if badge else ""
     windows = [w for w in (pool.get("windows") or []) if isinstance(w, dict)] if isinstance(pool.get("windows"), list) else []
     kicker = _pick_lang(pool, "kicker", is_en) or _pick_lang(pool, "detail", is_en)
 
@@ -2025,7 +2101,7 @@ def _render_gauge_panel(pool: dict[str, Any], is_en: bool) -> str:
         f'<div class="gauge-panel">'
         f'{svg}'
         f'<div class="gauge-info">'
-        f'<div class="gauge-name">{html.escape(title)}</div>'
+        f'<div class="gauge-head"><div class="gauge-name">{html.escape(title)}</div>{badge_html}</div>'
         f'{body}'
         f'<div class="gauge-kicker">{html.escape(kicker)}</div>'
         f'</div>'
@@ -2046,6 +2122,7 @@ def render_cockpit_page(
     routing: dict[str, Any] | None = None,
     lens: dict[str, Any] | None = None,
     capabilities: dict[str, Any] | None = None,
+    refreshed_at: str = "",
     msg: str = "",
     ok_flag: str = "",
     privacy: bool = False,
@@ -2087,6 +2164,17 @@ def render_cockpit_page(
     agy_pools.sort(key=lambda p: 0 if p.get("pool") == "agy_gemini_weekly" else 1)
     ext_pools = [p for p in pools if str(p.get("pool") or "") not in ("agy_gemini_weekly", "agy_claude_5h")]
     ext_pools.sort(key=lambda p: _EXT_POOL_ORDER.get(str(p.get("pool") or ""), 99))
+
+    has_cloud_agy = any(
+        "云端" in str(p.get("badge") or "") or "Cloud API" in str(p.get("badge_en") or "")
+        for p in agy_pools
+    )
+    if has_cloud_agy and not (agy_bridge and agy_bridge.get("tone") == "live"):
+        runtime_tag = "Antigravity 2.0 · Live Cloud API" if is_en else "Antigravity 2.0 · 云端实时 API"
+
+    ref_short = refreshed_at[11:19] if len(refreshed_at) >= 19 else refreshed_at
+    ref_suffix = (f"Updated {ref_short}" if is_en else f"更新于 {ref_short}") if ref_short else ""
+    hero_right_tag = f"{runtime_tag} · {ref_suffix}" if ref_suffix else runtime_tag
 
     if agy_pools:
         gauges_html = "".join(_render_gauge_panel(p, is_en) for p in agy_pools)
@@ -2420,6 +2508,8 @@ def render_cockpit_page(
         ),
         "__PAGE_LANG__": _js_json(use_lang),
         "__AUTO_STAR_PROBE__": "true" if auto_star_probe else "false",
+        "__INITIAL_STATE_SIG__": _js_json(_cockpit_state_sig(pools, len(awaiting))),
+        "__STATE_QUERY__": _js_json(f"?privacy={'1' if privacy else '0'}"),
     }
     js_block = _JS_PLACEHOLDER_RE.sub(lambda m: js_subs[m.group(0)], _JS_TEMPLATE)
 
@@ -2488,7 +2578,7 @@ def render_cockpit_page(
     <section class="vb-card">
       <div class="plate-head">
         <h2 class="plate-title">{html.escape(t['sec_gauges'])}</h2>
-        <span style="font-size:11.5px;color:var(--muted);">{html.escape(runtime_tag)}</span>
+        <span style="font-size:11.5px;color:var(--muted);">{html.escape(hero_right_tag)}</span>
       </div>
       <div class="vb-gauges">{gauges_html}</div>
     </section>
