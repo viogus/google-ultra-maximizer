@@ -31,8 +31,18 @@ def scan_once(db: FleetDB, ai_hub: Path) -> dict[str, Any]:
 
     # 2. Export any .md.gdoc pointer files if gdrive CLI is ready
     gdoc_events = sanitize_gdoc_pointers(ai_hub)
+    pending_gdocs: list[str] = []
     for ev in gdoc_events:
-        db.add_event("sanitizer", "GDOC_CHECK", ev)
+        if ev.startswith("gdoc_exported:"):
+            db.add_event("sanitizer", "GDOC_CHECK", ev)
+        else:
+            pending_gdocs.append(ev)
+    pending_gdocs.sort()
+    pending_json = json.dumps(pending_gdocs, ensure_ascii=False) if pending_gdocs else ""
+    if pending_json != db.get_meta("last_gdoc_pending_json", ""):
+        for ev in pending_gdocs:
+            db.add_event("sanitizer", "GDOC_CHECK", ev)
+        db.set_meta("last_gdoc_pending_json", pending_json)
 
     # 3. Scan every linked project's INBOX.md via mtime/sha256
     ingested: list[str] = []

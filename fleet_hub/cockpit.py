@@ -251,6 +251,27 @@ class CockpitServer:
                 except OSError:
                     pass
 
+            def _send_bytes(
+                self,
+                code: int,
+                content_type: str,
+                body: bytes,
+                *,
+                is_html: bool = False,
+                extra_headers: list[tuple[str, str]] | None = None,
+            ) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                for hk, hv in extra_headers or ():
+                    self.send_header(hk, hv)
+                self._send_security_headers(is_html=is_html)
+                try:
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
             def _send_json(
                 self,
                 code: int,
@@ -258,14 +279,7 @@ class CockpitServer:
                 extra_headers: list[tuple[str, str]] | None = None,
             ) -> None:
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                for hk, hv in extra_headers or ():
-                    self.send_header(hk, hv)
-                self._send_security_headers()
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(code, "application/json; charset=utf-8", body, extra_headers=extra_headers)
 
             def _send_html(
                 self,
@@ -273,15 +287,13 @@ class CockpitServer:
                 content: str,
                 extra_headers: list[tuple[str, str]] | None = None,
             ) -> None:
-                body = content.encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                for hk, hv in extra_headers or ():
-                    self.send_header(hk, hv)
-                self._send_security_headers(is_html=True)
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(
+                    code,
+                    "text/html; charset=utf-8",
+                    content.encode("utf-8"),
+                    is_html=True,
+                    extra_headers=extra_headers,
+                )
 
             def _redirect(
                 self,
@@ -295,7 +307,10 @@ class CockpitServer:
                 for hk, hv in extra_headers or ():
                     self.send_header(hk, hv)
                 self._send_security_headers()
-                self.end_headers()
+                try:
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _bound_port(self) -> int:
                 return int(cockpit.server.server_address[1])
@@ -433,7 +448,10 @@ class CockpitServer:
                     self.send_response(204)
                     self.send_header("Content-Length", "0")
                     self._send_security_headers()
-                    self.end_headers()
+                    try:
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                     return
                 qs = urllib.parse.parse_qs(parsed.query)
                 privacy_q = qs.get("privacy", [""])[0]

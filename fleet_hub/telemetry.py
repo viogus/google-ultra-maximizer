@@ -193,7 +193,7 @@ def _probe_storage(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
                 gd_cmd,
                 capture_output=True,
                 text=True,
-                timeout=8,
+                timeout=12,
                 env=gd_env,
             )
             if proc.returncode == 0:
@@ -297,11 +297,10 @@ def sync_gcp_credits_live(db: FleetDB, login_mode: bool = False) -> tuple[bool, 
     cmd = wrap_cmd([str(py_bin), str(GCP_CREDITS_PROBE), *(["--login"] if login_mode else [])])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=200 if login_mode else 40, env=env)
-        out = proc.stdout.strip()
-        if "{" not in out:
-            return False, f"GCP 账单探针未返回 JSON: {(proc.stderr or out)[:200]}", None
-        parsed = json.loads(out[out.index("{") :])
-    except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+        parsed = _parse_probe_json(proc.stdout)
+        if parsed is None:
+            return False, f"GCP 账单探针未返回 JSON: {(proc.stderr or proc.stdout.strip())[:200]}", None
+    except (subprocess.SubprocessError, OSError) as exc:
         return False, f"读取 GCP 账单失败: {exc}", None
 
     status = parsed.get("status")
@@ -314,6 +313,12 @@ def sync_gcp_credits_live(db: FleetDB, login_mode: bool = False) -> tuple[bool, 
         used = float(parsed["used_total"])
         cnt = int(parsed["active_grants_count"])
         return True, f"已自动同步 GCP 赠金账单（{cnt} 笔生效）：剩余 ${rem:.2f} / ${orig:.2f}（已扣 ${used:.2f}）", parsed
+    if status == "busy":
+        return (
+            False,
+            "浏览器配置正被 gflow 任务占用，请待当前生成任务结束后重试，或终端运行一次 `ultra gcp-login` 建立独立 GCP 账单会话",
+            parsed,
+        )
     if status == "needs_login":
         return False, "Google Cloud 浏览器会话未登录或已过期，请终端运行一次 `ultra gcp-login` 后重试", parsed
     return False, f"GCP 账单读取未完成: {parsed.get('reason') or status}", parsed

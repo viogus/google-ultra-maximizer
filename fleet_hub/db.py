@@ -5,12 +5,15 @@ from __future__ import annotations
 import contextlib
 import secrets
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from .config import DB_PATH
+
+_SQLITE_LOCK = threading.RLock()
 
 DEFAULT_POOLS: tuple[tuple[str, float, str], ...] = (
     ("agy_core", 100.0, "% rolling"),
@@ -67,15 +70,17 @@ class FleetDB:
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout=15000;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        # Serialize open/close across threads to avoid SQLite 3.51.0 Unix VFS AB-BA lock deadlock.
+        with _SQLITE_LOCK:
+            conn = sqlite3.connect(self.db_path, timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout=15000;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import http.client
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,8 +46,15 @@ from fleet_hub.burn_advisor import build_burn_recommendations, compute_routing_v
 from fleet_hub.cockpit import CockpitServer
 from fleet_hub.cockpit_ui import render_cockpit_page
 from fleet_hub.config import RuntimeSecrets, mask_email, save_settings_patch
+from fleet_hub.daemon import scan_once
 from fleet_hub.db import FleetDB
-from fleet_hub.gcp_credits_probe import parse_gcp_credits_table
+from fleet_hub.gcp_credits_probe import (
+    _build_launch_candidates,
+    _find_installed_playwright_chromium,
+    _is_profile_lock_error,
+    _run_probe,
+    parse_gcp_credits_table,
+)
 from fleet_hub.sanitizer import parse_inbox_sections, verify_task_assets
 from fleet_hub.telemetry import (
     _probe_ai_studio,
@@ -53,6 +62,7 @@ from fleet_hub.telemetry import (
     _probe_paid_api,
     collect_cockpit_snapshot,
     invalidate_telemetry_cache,
+    sync_gcp_credits_live,
 )
 from fleet_hub.updater import _github_get_json, check_for_updates, parse_semver, perform_self_update
 
@@ -2315,6 +2325,235 @@ class TestFleetHub(unittest.TestCase):
                 pdir, chan = gcp_credits_probe._resolve_profile_dir()
                 self.assertEqual(pdir, home_dir / ".config" / "ultra-maximizer" / "gcp-profile")
                 self.assertEqual(chan, "chromium")
+
+    def test_db_concurrent_open_close_no_deadlock_and_gdoc_dedup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fleet-lock-") as td:
+            root = Path(td)
+            db = FleetDB(root / "test.sqlite")
+            ai_hub = root / "AI-Projects"
+            ai_hub.mkdir()
+
+            # 1. High-concurrency FleetDB stress test (6 threads x 250 ops = 1500 ops)
+            before_fds = len(os.listdir("/dev/fd"))
+            errors: list[BaseException] = []
+
+            def _worker(tid: int) -> None:
+                try:
+                    for i in range(250):
+                        mod = i % 4
+                        if mod == 0:
+                            db.set_meta(f"stress_k_{tid}", str(i))
+                        elif mod == 1:
+                            db.get_meta(f"stress_k_{tid}", "")
+                        elif mod == 2:
+                            db.add_event("stress", "TEST_OP", f"{tid}:{i}")
+                        else:
+                            db.list_tasks(limit=5)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(idx,), daemon=True) for idx in range(6)]
+            deadline = time.monotonic() + 10.0
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+            alive = [t for t in threads if t.is_alive()]
+            self.assertEqual(alive, [], "Concurrent FleetDB operations deadlocked or timed out")
+            self.assertEqual(errors, [])
+            after_fds = len(os.listdir("/dev/fd"))
+            self.assertLessEqual(after_fds - before_fds, 2)
+
+            # 2. GDOC_CHECK deduplication across repeated scans
+            with mock.patch("fleet_hub.daemon.load_secrets", return_value=RuntimeSecrets()):
+                with mock.patch(
+                    "fleet_hub.daemon.sanitize_gdoc_pointers",
+                    return_value=["gdoc_pending:demo.md.gdoc (gdrive CLI unavailable)"],
+                ):
+                    scan_once(db, ai_hub)
+                    scan_once(db, ai_hub)
+                ev1 = [e for e in db.recent_events(20) if e["event_type"] == "GDOC_CHECK"]
+                self.assertEqual(len(ev1), 1)
+                self.assertIn("gdoc_pending:demo.md.gdoc", ev1[0]["detail"])
+                self.assertNotEqual(db.get_meta("last_gdoc_pending_json", ""), "")
+
+                with mock.patch(
+                    "fleet_hub.daemon.sanitize_gdoc_pointers",
+                    return_value=["gdoc_exported:demo.md"],
+                ):
+                    scan_once(db, ai_hub)
+                ev2 = [e for e in db.recent_events(20) if e["event_type"] == "GDOC_CHECK"]
+                self.assertEqual(len(ev2), 2)
+                self.assertEqual(ev2[0]["detail"], "gdoc_exported:demo.md")
+                self.assertEqual(db.get_meta("last_gdoc_pending_json", ""), "")
+
+    def test_gcp_probe_browser_fallback_and_busy_lock_handling(self) -> None:
+        class ProfileLockedError(Exception):
+            pass
+
+        self.assertTrue(_is_profile_lock_error(ProfileLockedError("locked")))
+        self.assertTrue(
+            _is_profile_lock_error(
+                RuntimeError(
+                    "BrowserType.launch_persistent_context: Failed to create a ProcessSingleton for your profile directory."
+                )
+            )
+        )
+        self.assertFalse(_is_profile_lock_error(RuntimeError("Executable doesn't exist at /tmp/chrome-headless-shell")))
+
+        with tempfile.TemporaryDirectory(prefix="fleet-pw-") as td:
+            root = Path(td)
+            browsers_dir = root / "playwright-browsers"
+            old_shell = browsers_dir / "chromium_headless_shell-1228" / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell"
+            new_shell = browsers_dir / "chromium_headless_shell-1243" / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell"
+            for bin_path in (old_shell, new_shell):
+                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(bin_path, 0o755)
+
+            full_bin = browsers_dir / "chromium-1240" / "chrome-mac-arm64" / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing"
+            full_bin.parent.mkdir(parents=True, exist_ok=True)
+            full_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(full_bin, 0o755)
+
+            self.assertEqual(_find_installed_playwright_chromium(headless=True, browsers_dir=browsers_dir), str(new_shell))
+            self.assertEqual(_find_installed_playwright_chromium(headless=False, browsers_dir=browsers_dir), str(full_bin))
+
+            beta_bin = root / "Google Chrome Beta"
+            beta_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            custom_bin = root / "Custom Chrome"
+            custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            cands = _build_launch_candidates(
+                "chrome",
+                headless=True,
+                sys_name="Darwin",
+                env={"CHROME_BINARY": str(custom_bin)},
+                browsers_dir=browsers_dir,
+                chrome_beta_path=beta_bin,
+            )
+            self.assertEqual(
+                cands,
+                [
+                    {"executable_path": str(custom_bin)},
+                    {"channel": "chrome-beta"},
+                    {"channel": "chrome"},
+                    {},
+                    {"executable_path": str(new_shell)},
+                ],
+            )
+
+            cands_default = _build_launch_candidates(
+                "chrome",
+                headless=True,
+                sys_name="Darwin",
+                env={},
+                browsers_dir=browsers_dir,
+                chrome_beta_path=beta_bin,
+            )
+            self.assertEqual(cands_default[0], {"channel": "chrome-beta"})
+            self.assertEqual(cands_default[1], {"channel": "chrome"})
+
+            # Dedicated Chromium profile must NOT select chrome-beta or chrome (avoids macOS Keychain mismatch)
+            cands_chromium = _build_launch_candidates(
+                "chromium",
+                headless=True,
+                sys_name="Darwin",
+                env={},
+                browsers_dir=browsers_dir,
+                chrome_beta_path=beta_bin,
+            )
+            self.assertEqual(cands_chromium, [{}, {"executable_path": str(new_shell)}])
+
+            launch_calls: list[dict[str, object]] = []
+
+            class FakeChromium:
+                async def launch_persistent_context(self, **kwargs):
+                    launch_calls.append(kwargs)
+                    raise RuntimeError(
+                        "BrowserType.launch_persistent_context: Failed to create a ProcessSingleton for your profile directory."
+                    )
+
+            class FakePWContext:
+                async def __aenter__(self):
+                    return types.SimpleNamespace(chromium=FakeChromium())
+
+                async def __aexit__(self, _exc_type, _exc, _tb):
+                    return False
+
+            fake_pw_async = types.ModuleType("playwright.async_api")
+            fake_pw_async.async_playwright = lambda: FakePWContext()  # type: ignore[attr-defined]
+            fake_pw_pkg = types.ModuleType("playwright")
+            fake_pw_pkg.async_api = fake_pw_async  # type: ignore[attr-defined]
+
+            import contextlib as _contextlib
+
+            @_contextlib.asynccontextmanager
+            async def _noop_lease(_pdir: Path):
+                yield
+
+            fake_home = root / "home"
+            fake_home.mkdir()
+            profile_dir = root / "profile_default"
+            env_iso = {"HOME": str(fake_home), "GFLOW_CLI_HOME": str(root / "gflow-home")}
+            with mock.patch.dict(os.environ, env_iso), \
+                    mock.patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.async_api": fake_pw_async}), \
+                    mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=fake_home), \
+                    mock.patch("fleet_hub.gcp_credits_probe._resolve_profile_dir", return_value=(profile_dir, "chrome")), \
+                    mock.patch("fleet_hub.gcp_credits_probe._optional_lease", _noop_lease), \
+                    mock.patch(
+                        "fleet_hub.gcp_credits_probe._build_launch_candidates",
+                        return_value=[{"channel": "chrome-beta"}, {"channel": "chrome"}, {}],
+                    ):
+                res_busy = asyncio.run(_run_probe(login_mode=False))
+
+            self.assertEqual(res_busy["status"], "busy")
+            self.assertEqual(len(launch_calls), 1)
+            self.assertEqual(launch_calls[0].get("channel"), "chrome-beta")
+            self.assertIn("--password-store=basic", launch_calls[0].get("args", []))
+
+            # Dedicated gcp-profile (login_mode=True) uses OS keychain (no --password-store=basic)
+            launch_calls.clear()
+            with mock.patch.dict(os.environ, env_iso), \
+                    mock.patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.async_api": fake_pw_async}), \
+                    mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=fake_home), \
+                    mock.patch("fleet_hub.gcp_credits_probe._optional_lease", _noop_lease), \
+                    mock.patch("fleet_hub.gcp_credits_probe._build_launch_candidates", return_value=[{}]):
+                res_login_busy = asyncio.run(_run_probe(login_mode=True))
+            self.assertEqual(res_login_busy["status"], "busy")
+            self.assertEqual(len(launch_calls), 1)
+            self.assertNotIn("--password-store=basic", launch_calls[0].get("args", []))
+
+            # ProfileLockedError from _optional_lease returns busy cleanly without launching Chromium
+            @_contextlib.asynccontextmanager
+            async def _locked_lease(_pdir: Path):
+                raise ProfileLockedError("held by gflow")
+                yield
+
+            launch_calls.clear()
+            with mock.patch.dict(os.environ, env_iso), \
+                    mock.patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.async_api": fake_pw_async}), \
+                    mock.patch("fleet_hub.gcp_credits_probe.Path.home", return_value=fake_home), \
+                    mock.patch("fleet_hub.gcp_credits_probe._resolve_profile_dir", return_value=(profile_dir, "chrome")), \
+                    mock.patch("fleet_hub.gcp_credits_probe._optional_lease", _locked_lease):
+                res_lease_busy = asyncio.run(_run_probe(login_mode=False))
+            self.assertEqual(res_lease_busy["status"], "busy")
+            self.assertEqual(launch_calls, [])
+
+            db = FleetDB(root / "sync.sqlite")
+            fake_proc = mock.Mock(
+                returncode=0,
+                stdout='2026-12-01 debug line\n{"status": "busy", "reason": "profile locked"}\n',
+                stderr="",
+            )
+            with mock.patch("fleet_hub.telemetry._playwright_python", return_value=Path(sys.executable)), \
+                    mock.patch("fleet_hub.telemetry.subprocess.run", return_value=fake_proc):
+                ok_sync, msg_sync, parsed_sync = sync_gcp_credits_live(db)
+            self.assertFalse(ok_sync)
+            self.assertIn("gflow 任务占用", msg_sync)
+            self.assertIsNotNone(parsed_sync)
+            assert parsed_sync is not None
+            self.assertEqual(parsed_sync["status"], "busy")
 
 
 if __name__ == "__main__":
